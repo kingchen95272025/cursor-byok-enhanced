@@ -220,13 +220,14 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
     let model_id = required(&input.model_id, "model id")?;
     let reasoning_effort = normalize_effort(input.reasoning_effort.as_deref(), true)?;
     let anthropic_thinking_effort = match input.model_type {
-        ModelType::Anthropic => Some(
-            normalize_effort(
-                input.anthropic_thinking_effort.as_deref().or(Some("xhigh")),
-                false,
-            )?
-            .expect("Anthropic effort has a default"),
-        ),
+        // Desktop models keep the historical xhigh default. `none` is the
+        // opt-out used by headless bridge catalogues: a bridge model must not
+        // inherit thinking the Cursor request never asked for, while an
+        // explicit Cursor effort still wins in `configure()`.
+        ModelType::Anthropic => match input.anthropic_thinking_effort.as_deref().map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("none") => None,
+            value => normalize_effort(value.or(Some("xhigh")), false)?,
+        },
         ModelType::OpenAi => None,
     };
     let openai_endpoint = match input.model_type {
@@ -474,6 +475,87 @@ impl ModelSpec {
             context_window_tokens: None,
             supports_image_generation: false,
             extra_params: serde_json::json!({}),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn anthropic_input(effort: Option<&str>) -> ModelConfigInput {
+        let mut value = json!({
+            "display_name": "Probe",
+            "type": "anthropic",
+            "base_url": "http://127.0.0.1:3425/v1",
+            "api_key": "test-only",
+            "tooltip_data": "Magpie / probe",
+            "model_id": "probe/model"
+        });
+        if let Some(effort) = effort {
+            value["anthropic_thinking_effort"] = json!(effort);
+        }
+        serde_json::from_value(value).expect("valid model input")
+    }
+
+    #[test]
+    fn bridge_opt_out_disables_the_xhigh_default() {
+        let normalized = normalize_model_input(&anthropic_input(Some("none"))).unwrap();
+        assert_eq!(normalized.anthropic_thinking_effort, None);
+
+        let mut spec = ModelSpec::new("probe/model");
+        let config = config_from(&normalized);
+        config.configure(&mut spec);
+        assert!(!spec.reasoning.enabled);
+        assert_eq!(spec.reasoning.effort, None);
+    }
+
+    #[test]
+    fn desktop_anthropic_models_keep_the_xhigh_default() {
+        let normalized = normalize_model_input(&anthropic_input(None)).unwrap();
+        assert_eq!(
+            normalized.anthropic_thinking_effort.as_deref(),
+            Some("xhigh")
+        );
+    }
+
+    #[test]
+    fn explicit_anthropic_effort_is_preserved() {
+        let normalized = normalize_model_input(&anthropic_input(Some("high"))).unwrap();
+        assert_eq!(
+            normalized.anthropic_thinking_effort.as_deref(),
+            Some("high")
+        );
+    }
+
+    fn config_from(input: &ModelConfigInput) -> ModelConfig {
+        ModelConfig {
+            model_hash: "probe".into(),
+            sort_order: input.sort_order,
+            display_name: input.display_name.clone(),
+            group_name: input.group_name.clone(),
+            model_type: input.model_type,
+            base_url: input.base_url.clone(),
+            use_full_url: input.use_full_url,
+            api_key: input.api_key.clone(),
+            tooltip_data: input.tooltip_data.clone(),
+            model_id: input.model_id.clone(),
+            reasoning_effort: input.reasoning_effort.clone(),
+            openai_endpoint: input.openai_endpoint.clone(),
+            openai_extra_params_enabled: input.openai_extra_params_enabled,
+            openai_extra_params: input.openai_extra_params.clone(),
+            custom_headers_enabled: input.custom_headers_enabled,
+            custom_headers: input.custom_headers.clone(),
+            anthropic_extra_params_enabled: input.anthropic_extra_params_enabled,
+            anthropic_extra_params: input.anthropic_extra_params.clone(),
+            context_window_tokens: input.context_window_tokens,
+            max_completion_tokens: input.max_completion_tokens,
+            anthropic_max_tokens: input.anthropic_max_tokens,
+            anthropic_thinking_effort: input.anthropic_thinking_effort.clone(),
+            thinking_budget_tokens: input.thinking_budget_tokens,
+            created_at_ms: 0,
+            updated_at_ms: 0,
         }
     }
 }

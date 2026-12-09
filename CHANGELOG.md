@@ -3,6 +3,12 @@
 本仓库从引擎 `0.2.23` 开始记录。更早的逐版本变化（插件 0.2.2 → 0.2.64 期间）见
 [插件仓库 CHANGELOG](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/CHANGELOG.md)。
 
+## 0.2.24 — 2026-12-09
+
+- **修复（桥接默认思考档位）**：无头桥接中 `endpoint: "anthropic"` 的模型不再继承桌面应用的 `xhigh` thinking 默认。`catalogue()` 显式写入 `anthropic_thinking_effort: "none"`，`normalize_model_input` 将 `none` 归一为未设置；Cursor 请求显式携带的 effort / thinking 仍然优先透传。此前仅切换请求格式就会把模型推到最高推理档，导致探索性工具调用（尤其是读文件）异常增多。
+- **测试**：新增「`none` 关闭默认」「桌面输入保持 `xhigh`」「显式 effort 保留」「未设置 endpoint 行为不变」四组用例；`cargo fmt`、`cargo clippy -D warnings` 与相关单测通过。
+- 版本号升至 0.2.24。
+
 ## 1.0.2 — 2026-12-09
 
 首个独立桌面客户端发布：

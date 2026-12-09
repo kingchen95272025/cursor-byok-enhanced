@@ -14,7 +14,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.23`，发布标签 `engine-0.2.23`
+- 当前引擎版本：`0.2.24`，发布标签 `engine-0.2.24`
 
 ## 二、独立使用与发布
 
@@ -26,7 +26,7 @@
 发布规则：
 
 - 引擎版本以 `cursor-magpie-bridge --version` 为准；
-- 每次原生源码变化提升引擎版本，并打标签 `engine-<version>`（例如 `engine-0.2.23`）；
+- 每次原生源码变化提升引擎版本，并打标签 `engine-<version>`（例如 `engine-0.2.24`）；
 - 标签是下游插件的引用锚点；标签一旦发布不再移动；
 - 仅文档变化不提升引擎版本、不打新标签。
 
@@ -80,7 +80,7 @@ git push origin engine-0.2.24
 插件的构建命令示例（与脚本一致）：
 
 ```sh
-git clone --branch engine-0.2.23 --depth 1 \
+git clone --branch engine-0.2.24 --depth 1 \
   https://github.com/kingchen95272025/cursor-byok-enhanced.git "$build/source"
 test "$(git -C "$build/source" rev-parse HEAD)" = "<pinned-commit>"
 cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
@@ -91,6 +91,7 @@ cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
 
 | 引擎版本 | 插件版本 | 主要内容 |
 |---|---|---|
+| `0.2.24` | `0.2.67` | 桥接 Anthropic 模型不再继承桌面端 `xhigh` thinking 默认，仅透传 Cursor 显式请求的 effort |
 | `0.2.23` | `0.2.64` | 首次同步：上行双编码、3.27/3.33 兼容、后台子代理完成链路、MCP 紧凑目录、轻量模式、Linux 信任与 vendored OpenSSL |
 
 引擎版本只在原生源码变化时提升；仅插件 JS 层变化时，插件版本提升而 `engineVersion` 保持不变。

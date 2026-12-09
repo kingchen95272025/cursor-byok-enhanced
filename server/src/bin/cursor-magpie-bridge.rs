@@ -84,10 +84,15 @@ fn catalogue(bytes: &[u8]) -> Result<Vec<ModelConfigInput>, Box<dyn std::error::
             "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
             "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
             "context_window_tokens":m.context.filter(|v| *v > 0),
-            "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.23"}
+            "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.24"}
         });
         if let Some(endpoint) = openai_endpoint {
             value["openai_endpoint"] = json!(endpoint);
+        }
+        if m.endpoint.trim() == "anthropic" {
+            // Do not inherit the desktop app's xhigh thinking default: the
+            // bridge must only forward what the Cursor request asked for.
+            value["anthropic_thinking_effort"] = json!("none");
         }
         Ok(serde_json::from_value(value)?)
     }).collect()
@@ -119,11 +124,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let argument = std::env::args().nth(1);
     if argument.as_deref() == Some("--version") {
-        println!("0.2.23");
+        println!("0.2.24");
         return Ok(());
     }
     if argument.as_deref() == Some("--help") || argument.is_none() {
-        println!("cursor-magpie-bridge 0.2.23\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
+        println!("cursor-magpie-bridge 0.2.24\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
         return Ok(());
     }
     // A dedicated directory is mandatory: never open the desktop BYOK database.
@@ -266,6 +271,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cursor_server::model::{ModelType, OPENAI_RESPONSES_ENDPOINT};
     fn config() -> serde_json::Value {
         json!({"gateway":"http://127.0.0.1:3425/v1","key":"test-only","model":"p/b","models":[{"id":"p/a","name":"A","context":200000},{"id":"p/b","name":"B"}]})
     }
@@ -277,6 +283,25 @@ mod tests {
         assert_eq!(models[0].base_url, "http://127.0.0.1:3425/v1");
         assert_eq!(models[0].api_key, "test-only");
     }
+    #[test]
+    fn anthropic_endpoint_opts_out_of_the_xhigh_default() {
+        let mut c = config();
+        c["model"] = json!("p/a");
+        c["models"] = json!([{"id": "p/a", "name": "A", "endpoint": "anthropic"}]);
+        let models = catalogue(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!(models[0].model_type, ModelType::Anthropic);
+        assert_eq!(models[0].anthropic_thinking_effort.as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn unset_endpoint_keeps_the_existing_defaults() {
+        let models = catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
+        assert_eq!(models[0].model_type, ModelType::OpenAi);
+        let normalized = cursor_server::model::normalize_model_input(&models[0]).unwrap();
+        assert_eq!(normalized.openai_endpoint, OPENAI_RESPONSES_ENDPOINT);
+        assert_eq!(normalized.anthropic_thinking_effort, None);
+    }
+
     #[test]
     fn rejects_remote_and_duplicate_models() {
         let mut c = config();

@@ -180,7 +180,7 @@ export CURSOR_BYOK_DATA_DIR="/absolute/data/dir"   # 必填、绝对路径
 ## 八、版本核对
 
 ```sh
-./cursor-magpie-bridge --version   # 期望 0.2.23
+./cursor-magpie-bridge --version   # 期望 0.2.24
 ```
 
 版本改动时需要同步 `server/src/bin/cursor-magpie-bridge.rs` 的三处字符串（`--version`、Usage、User-Agent）与下游插件的 `integrity.json`。完整流程见 [SYNC.md](./SYNC.md)。
@@ -190,7 +190,7 @@ export CURSOR_BYOK_DATA_DIR="/absolute/data/dir"   # 必填、绝对路径
 插件固定本仓库的引擎标签，直接克隆源码构建，不再对上游打补丁：
 
 ```sh
-git clone --branch engine-0.2.23 --depth 1 \
+git clone --branch engine-0.2.24 --depth 1 \
   https://github.com/kingchen95272025/cursor-byok-enhanced.git "$build/source"
 test "$(git -C "$build/source" rev-parse HEAD)" = "<pinned-commit>"
 cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
