@@ -34,6 +34,10 @@ parking_lot = "0.12"
 pem = "3"
 prost = "0.13"
 prost-types = "0.13"
+# Linux builds ship one binary per architecture, including a cross-compiled
+# arm64 from an amd64 container. Linking a vendored OpenSSL is what makes that
+# cross-build possible, and it removes the target's libssl version dependency.
+openssl-sys = { version = "0.9", features = ["vendored"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "brotli", "deflate", "gzip", "json", "native-tls", "socks", "stream", "system-proxy", "zstd"] }
 regex = "1"
 rcgen = { version = "0.14", features = ["aws_lc_rs", "pem", "x509-parser"] }

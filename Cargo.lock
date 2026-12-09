@@ -1221,6 +1221,7 @@ dependencies = [
  "image",
  "include_dir",
  "json5",
+ "openssl-sys",
  "parking_lot",
  "pem",
  "prost",

@@ -210,7 +210,72 @@ fn is_installed(cert: &str) -> Result<bool> {
     windows::is_installed(cert)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+fn is_installed(cert: &str) -> Result<bool> {
+    // A system-wide anchor is the strongest signal and keeps the historical
+    // behaviour for users who already ran update-ca-certificates.
+    if let Ok(installed) = fs::read_to_string(linux_anchor_file()) {
+        if installed.trim() == cert.trim() {
+            return Ok(true);
+        }
+    }
+    // Cursor is an Electron app and reads extra runtime arguments from
+    // <config-home>/Cursor/argv.json. The installer points
+    // `certificate-authority` at this CA, which needs no root.
+    for argv_file in linux_cursor_argv_files() {
+        if let Ok(content) = fs::read_to_string(&argv_file) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
+                if let Some(path) = value.get("certificate-authority").and_then(|value| value.as_str()) {
+                    if fs::read_to_string(path)
+                        .map(|text| text.trim() == cert.trim())
+                        .unwrap_or(false)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    // Chromium also trusts the per-user NSS database. The installer records a
+    // fingerprint once `certutil -A` succeeds, so startup never shells out.
+    if let Some(data_dir) = std::env::var_os("CURSOR_BYOK_DATA_DIR").map(PathBuf::from) {
+        if let Ok(content) = fs::read_to_string(data_dir.join("ca/trusted.json")) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
+                let digest = value.get("sha256").and_then(|value| value.as_str()).unwrap_or_default();
+                if !digest.is_empty() && digest.eq_ignore_ascii_case(&cert_sha256(cert.trim())) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn cert_sha256(cert: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(cert.as_bytes()))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_cursor_argv_files() -> Vec<PathBuf> {
+    // A systemd user service may not carry XDG_CONFIG_HOME even though the
+    // installer had it, so both the XDG location and the historical
+    // ~/.config/Cursor/argv.json stay readable.
+    let mut files = Vec::new();
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+        files.push(config.join("Cursor").join("argv.json"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        let fallback = home.join(".config").join("Cursor").join("argv.json");
+        if !files.contains(&fallback) {
+            files.push(fallback);
+        }
+    }
+    files
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn is_installed(cert: &str) -> Result<bool> {
     match fs::read_to_string(linux_anchor_file()) {
         Ok(installed) => Ok(installed.trim() == cert.trim()),
