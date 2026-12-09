@@ -115,7 +115,7 @@ export CURSOR_BYOK_DATA_DIR="$HOME/.local/share/cursor-byok-enhanced"
 成功时 stdout 输出一行就绪事件（stdout 只承载事件，日志全部走 stderr）：
 
 ```json
-{"event":"ready","proxy":"127.0.0.1:PORT","backend":"http://127.0.0.1:PORT","models":2,"mode":"default"}
+{"event":"ready","proxy":"http://127.0.0.1:PORT","backend":"http://127.0.0.1:PORT","models":2,"mode":"default"}
 ```
 
 连接文件变化后 2 秒内热更新；成功输出 `{"event":"catalogue","models":N}`。文件非法或写入不完整时保留上一份完整目录，不会清空模型。
@@ -150,7 +150,7 @@ export CURSOR_BYOK_DATA_DIR="$HOME/.local/share/cursor-byok-enhanced"
 
 ## 六、兼容边界
 
-- **已覆盖的客户端断点**：Cursor 3.27（`plan` 字段）、3.29+（`data_binary`）、3.33（后台完成通知 header）；其余版本走同一套公共路径。
+- **已覆盖的协议断点**：Cursor 3.27（`plan` 字段）、3.29+（`data_binary`）、3.33（后台完成通知 header）；完整适配范围以插件仓库的兼容矩阵为准，其余版本走同一套公共路径。
 - **本地循环保持关闭**：Statsig gate `agent_host_local_loop` 被显式置为 `false`，继续使用经典 agent 循环；`RunInferenceRunRequest` 尚未实现。
 - **不修改客户端**：不修改 Cursor/Grok Build 安装包或二进制，不改变登录与账号体系，不接管 Tab 补全。
 - **桌面端源码仍在仓库中**：上游的桌面应用、管理 API 等代码保留以维持完整历史，但本分支的维护重点是 `cursor-server` 与 `cursor-magpie-bridge`。

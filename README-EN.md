@@ -111,7 +111,7 @@ export CURSOR_BYOK_DATA_DIR="$HOME/.local/share/cursor-byok-enhanced"
 On success, stdout carries one ready event (stdout is reserved for events; logs go to stderr):
 
 ```json
-{"event":"ready","proxy":"127.0.0.1:PORT","backend":"http://127.0.0.1:PORT","models":2,"mode":"default"}
+{"event":"ready","proxy":"http://127.0.0.1:PORT","backend":"http://127.0.0.1:PORT","models":2,"mode":"default"}
 ```
 
 The connection file is hot-reloaded within 2 seconds and emits `{"event":"catalogue","models":N}` on success. Invalid or partially written files keep the last complete catalogue.
@@ -146,7 +146,7 @@ A version bump touches three strings in `server/src/bin/cursor-magpie-bridge.rs`
 
 ## Compatibility boundaries
 
-- Covered client breakpoints: Cursor 3.27 (`plan` field), 3.29+ (`data_binary`), 3.33 (completion headers); all other versions share the common path.
+- Covered protocol breakpoints: Cursor 3.27 (`plan` field), 3.29+ (`data_binary`), 3.33 (completion headers); see the plugin repository for the full compatibility matrix. All other versions share the common path.
 - The local loop stays off: Statsig gate `agent_host_local_loop` is forced to `false`; `RunInferenceRunRequest` is not implemented.
 - No client modification: Cursor/Grok Build binaries, login, and accounts are untouched; Tab completion is not intercepted.
 - Upstream desktop code remains in the tree for history; maintenance focuses on `cursor-server` and `cursor-magpie-bridge`.

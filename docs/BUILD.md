@@ -27,12 +27,10 @@ cargo build --locked --release -p cursor-server --bin cursor-magpie-bridge
 ### Linux（目标发行版上构建）
 
 ```sh
-# Linux 补丁新增 vendored OpenSSL，先做一次锁文件解析（本仓库已补全）
-cargo metadata --format-version 1 --locked >/dev/null
 cargo build --locked --release -p cursor-server --bin cursor-magpie-bridge
 ```
 
-在目标发行版上构建可以获得与该系统一致的 glibc 基线。Debian/Ubuntu 需要 `build-essential`、`pkg-config`、`cmake`、`perl`；其余依赖由 Cargo 获取。
+在目标发行版上构建可以获得与该系统一致的 glibc 基线。Debian/Ubuntu 需要 `build-essential`、`pkg-config`、`cmake`、`perl`；其余依赖由 Cargo 获取。本仓库已补全 `openssl-src` 锁文件，可直接使用 `--locked`；只有新增或修改依赖时才需要先运行 `cargo metadata --format-version 1` 重新解析。
 
 ## 三、交叉编译
 
@@ -145,7 +143,7 @@ export CURSOR_BYOK_DATA_DIR="/absolute/data/dir"   # 必填、绝对路径
 就绪事件示例：
 
 ```json
-{"event":"ready","proxy":"127.0.0.1:49152","backend":"http://127.0.0.1:49153","models":2,"mode":"default"}
+{"event":"ready","proxy":"http://127.0.0.1:49152","backend":"http://127.0.0.1:49153","models":2,"mode":"default"}
 ```
 
 注意事项：
