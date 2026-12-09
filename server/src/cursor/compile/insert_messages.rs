@@ -321,10 +321,7 @@ mod tests {
     fn action(
         completions: Vec<pb::BackgroundTaskCompletion>,
     ) -> pb::BackgroundTaskCompletionAction {
-        pb::BackgroundTaskCompletionAction {
-            completions,
-            ..Default::default()
-        }
+        pb::BackgroundTaskCompletionAction { completions }
     }
 
     #[test]

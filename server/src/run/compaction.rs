@@ -518,7 +518,7 @@ mod tests {
             "x".repeat(200_000),
         );
 
-        let raw = project_messages(&[full.clone()]).unwrap();
+        let raw = project_messages(std::slice::from_ref(&full)).unwrap();
         assert!(
             validate_compacted(&prepared, &raw).is_err(),
             "the persisted full catalogue alone must overflow the budget"

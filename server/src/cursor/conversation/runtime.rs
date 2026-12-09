@@ -176,7 +176,6 @@ impl ConversationRuntime {
                                 pb::conversation_action::Action::BackgroundTaskCompletionAction(
                                     pb::BackgroundTaskCompletionAction {
                                         completions: std::mem::take(&mut wake_pending),
-                                        ..Default::default()
                                     },
                                 ),
                             ),
@@ -273,7 +272,6 @@ impl ConversationRuntime {
                                     pb::conversation_action::Action::BackgroundTaskCompletionAction(
                                         pb::BackgroundTaskCompletionAction {
                                             completions: std::mem::take(&mut wake_pending),
-                                            ..Default::default()
                                         },
                                     ),
                                 ),
@@ -1054,7 +1052,6 @@ fn spawn_run_request(
                         tool_call_id: Some(parent_tool_call_id),
                         ..Default::default()
                     }],
-                    ..Default::default()
                 };
                 registry
                     .clear_background_subagent(&parent_request_id, &agent_id)
