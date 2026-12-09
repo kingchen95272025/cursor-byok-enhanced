@@ -2,7 +2,7 @@
 
 > 独立可用的 Cursor 本地模型网关，同时也是 [Magpie ↔ Grok Build（Cursor）桥接](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced) 的底层引擎。基于 [leookun/cursor-byok](https://github.com/leookun/cursor-byok) `v1.0.1` 归档版的增强分支。
 
-[配套插件（下游消费方）](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced) · [English](./README-EN.md) · [增强清单](./docs/ENGINE-CHANGES.md) · [构建指南](./docs/BUILD.md) · [同步约定](./docs/SYNC.md)
+[下载桌面客户端](https://github.com/kingchen95272025/cursor-byok-enhanced/releases/latest) · [配套插件（下游消费方）](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced) · [English](./README-EN.md) · [增强清单](./docs/ENGINE-CHANGES.md) · [构建指南](./docs/BUILD.md) · [同步约定](./docs/SYNC.md)
 
 ---
 
@@ -79,7 +79,7 @@ Magpie 网关 → 模型服务商
 
 ### 4.1 方式一：桌面应用（独立使用）
 
-独立使用时与上游一致：构建桌面应用，在界面中配置模型端点、API Key 与模型 ID，再由 Cursor 使用本机网关。
+可以从 [GitHub Releases](https://github.com/kingchen95272025/cursor-byok-enhanced/releases/latest) 直接下载当前平台的安装包；也可以从源码构建：
 
 ```sh
 npm --prefix apps/desktop ci

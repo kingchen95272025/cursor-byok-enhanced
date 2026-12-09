@@ -2,7 +2,7 @@
 
 > A standalone local model gateway for Cursor, and the underlying engine of the [Magpie ↔ Grok Build (Cursor) bridge](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced). An enhanced fork of the archived [leookun/cursor-byok](https://github.com/leookun/cursor-byok) `v1.0.1`.
 
-[Companion plugin (downstream consumer)](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced) · [中文](./README.md) · [Change inventory](./docs/ENGINE-CHANGES.md) · [Build guide](./docs/BUILD.md) · [Sync workflow](./docs/SYNC.md)
+[Download desktop app](https://github.com/kingchen95272025/cursor-byok-enhanced/releases/latest) · [Companion plugin (downstream consumer)](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced) · [中文](./README.md) · [Change inventory](./docs/ENGINE-CHANGES.md) · [Build guide](./docs/BUILD.md) · [Sync workflow](./docs/SYNC.md)
 
 ---
 
@@ -77,7 +77,7 @@ See [docs/ENGINE-CHANGES.md](./docs/ENGINE-CHANGES.md) for code locations and te
 
 ### Option 1: desktop app (standalone)
 
-Standalone use follows the upstream workflow: build the desktop app, configure model endpoints, API keys, and model ids in the UI, then point Cursor at the local gateway.
+Download the installer for your platform from [GitHub Releases](https://github.com/kingchen95272025/cursor-byok-enhanced/releases/latest), or build from source:
 
 ```sh
 npm --prefix apps/desktop ci

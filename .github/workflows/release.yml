@@ -142,8 +142,8 @@ jobs:
         with:
           projectPath: apps/desktop
           tagName: v__VERSION__
-          releaseName: Cursor BYOK v__VERSION__
-          releaseBody: ${{ contains(needs.prepare.outputs.version, '-') && 'Beta release. Download the installer for your platform from the assets below.' || 'Download the installer for your platform from the assets below.' }}
+          releaseName: Cursor BYOK Enhanced v__VERSION__
+          releaseBody: ${{ contains(needs.prepare.outputs.version, '-') && 'Beta release of the standalone enhanced fork. Download the installer for your platform below.' || 'Standalone enhanced fork of cursor-byok. Download the installer for your platform below.' }}
           releaseDraft: true
           prerelease: false
           uploadUpdaterJson: true

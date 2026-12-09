@@ -3,6 +3,17 @@
 本仓库从引擎 `0.2.23` 开始记录。更早的逐版本变化（插件 0.2.2 → 0.2.64 期间）见
 [插件仓库 CHANGELOG](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/CHANGELOG.md)。
 
+## 1.0.2 — 2026-12-09
+
+首个独立桌面客户端发布：
+
+- 提供 macOS（arm64 / x64）、Windows x64、Linux x64 桌面安装包，见
+  [GitHub Releases](https://github.com/kingchen95272025/cursor-byok-enhanced/releases/latest)。
+- 客户端使用本仓库的更新源与新的 Tauri 更新签名密钥；安装后由本仓库的 `latest.json` 提供升级。
+- 合并引擎 `0.2.23` 的全部增强：Cursor 3.27/3.29+/3.33 协议兼容、后台子代理完成链路、
+  MCP 大目录紧凑渲染、轻量模式与 Linux 用户级证书信任。
+- 版本号为 `1.0.2`；引擎自身版本仍为 `0.2.23`。
+
 ## 0.2.23 — 2026-12-09
 
 首次把 `magpie-agent-cursor-bridge-enhanced` 对底层引擎的全部改动同步到本仓库，基线为
