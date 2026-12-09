@@ -32,9 +32,7 @@ pub(super) struct Projection {
 /// Tool call ids of the entries that actually finish a task. Progress and
 /// reparenting notices share the tool call id with the real finish, so they
 /// must never consume its deduplication slot.
-pub(crate) fn finished_tool_call_ids(
-    action: &pb::BackgroundTaskCompletionAction,
-) -> Vec<&str> {
+pub(crate) fn finished_tool_call_ids(action: &pb::BackgroundTaskCompletionAction) -> Vec<&str> {
     action
         .completions
         .iter()
@@ -153,13 +151,15 @@ pub(super) fn project(
                     .as_deref()
                     .filter(|id| !id.is_empty())
                     .map(str::to_string);
-                Some(provided.or_else(|| resolve_subagent_id(tool_call_id)).ok_or_else(
-                    || {
-                        Error::Protocol(
-                            "background subagent completion has no subagent_id".into(),
-                        )
-                    },
-                )?)
+                Some(
+                    provided
+                        .or_else(|| resolve_subagent_id(tool_call_id))
+                        .ok_or_else(|| {
+                            Error::Protocol(
+                                "background subagent completion has no subagent_id".into(),
+                            )
+                        })?,
+                )
             }
             pb::BackgroundTaskKind::Unspecified => unreachable!(),
         };
@@ -305,10 +305,7 @@ fn status_name(status: pb::BackgroundTaskStatus) -> &'static str {
 mod tests {
     use super::*;
 
-    fn completion(
-        subagent_id: Option<&str>,
-        tool_call_id: &str,
-    ) -> pb::BackgroundTaskCompletion {
+    fn completion(subagent_id: Option<&str>, tool_call_id: &str) -> pb::BackgroundTaskCompletion {
         pb::BackgroundTaskCompletion {
             task_id: "task-1".into(),
             kind: pb::BackgroundTaskKind::Subagent as i32,
@@ -356,10 +353,7 @@ mod tests {
     fn only_finished_notifications_consume_the_dedup_slot() {
         let mut progress = completion(Some("agent-1"), "call-1");
         progress.reason = pb::BackgroundTaskCompletionReason::TaskProgress as i32;
-        let batch = action(vec![
-            progress,
-            completion(Some("agent-1"), "call-1"),
-        ]);
+        let batch = action(vec![progress, completion(Some("agent-1"), "call-1")]);
         let ids = finished_tool_call_ids(&batch);
         assert_eq!(
             ids,
@@ -375,10 +369,8 @@ mod tests {
             completion(Some("agent-1"), "call-1"),
         ]))
         .expect_err("a batch repeating a tool call must be rejected");
-        assert!(
-            error
-                .to_string()
-                .contains("duplicate background task completion")
-        );
+        assert!(error
+            .to_string()
+            .contains("duplicate background task completion"));
     }
 }

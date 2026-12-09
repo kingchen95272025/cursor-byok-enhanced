@@ -330,9 +330,7 @@ async fn bidi_handler(
         match parent_headers(&parts.headers, completion_tool_call_id) {
             Ok(parent) => {
                 if completion_tool_call_id.is_some()
-                    && !parts
-                        .headers
-                        .contains_key("x-parent-agent-tool-call-id")
+                    && !parts.headers.contains_key("x-parent-agent-tool-call-id")
                 {
                     tracing::info!(
                         request_id = %decoded.request_id,
@@ -397,8 +395,7 @@ async fn bidi_handler(
     // Validate the whole batch before touching any deduplication state: a
     // batch rejected here must not consume the slot its corrected retry needs.
     if let Some(action) = decoded.background_completion_action() {
-        if let Err(error) =
-            crate::cursor::compile::validate_background_completion_structure(action)
+        if let Err(error) = crate::cursor::compile::validate_background_completion_structure(action)
         {
             trace.request(
                 "bidi_request",

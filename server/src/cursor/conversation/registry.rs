@@ -259,8 +259,9 @@ impl ConversationRegistry {
     ) -> bool {
         let now = Instant::now();
         let mut completions = self.inner.background_completions.lock().await;
-        completions
-            .retain(|_, accepted| now.duration_since(*accepted) < BACKGROUND_COMPLETION_RETRY_WINDOW);
+        completions.retain(|_, accepted| {
+            now.duration_since(*accepted) < BACKGROUND_COMPLETION_RETRY_WINDOW
+        });
         completions.contains_key(&background_completion_key(conversation_id, tool_call_id))
     }
 

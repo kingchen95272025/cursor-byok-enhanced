@@ -140,7 +140,9 @@ pub fn request(id: u32, call: &ToolCall, context: &ExecContext) -> Result<pb::Ag
                 // Sync mode: the client must execute this subagent inline.
                 Some(false)
             } else {
-                call.arguments.get("run_in_background").and_then(Value::as_bool)
+                call.arguments
+                    .get("run_in_background")
+                    .and_then(Value::as_bool)
             },
             continuation_config: None,
             parent_conversation_id: Some(context.conversation_id.clone()),

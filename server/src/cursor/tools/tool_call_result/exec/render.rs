@@ -195,8 +195,7 @@ pub(super) fn task(
             // `background_reason`. A subagent is synchronous only when it ran
             // inline and neither side asked for the background.
             let is_background = !crate::config::subagent_sync()
-                && (value.background_reason
-                    != pb::SubagentBackgroundReason::Unspecified as i32
+                && (value.background_reason != pb::SubagentBackgroundReason::Unspecified as i32
                     || call
                         .arguments
                         .get("run_in_background")

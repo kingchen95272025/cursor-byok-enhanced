@@ -15,8 +15,7 @@ use crate::{
         },
         compile::{
             compile_background_completion, compile_injection, compile_user_message_action,
-            finished_tool_call_ids,
-            CursorRunContext, RuntimeAction,
+            finished_tool_call_ids, CursorRunContext, RuntimeAction,
         },
         prompting::PromptCompiler,
         protocol::events,
@@ -571,10 +570,10 @@ impl ConversationOutput {
                                 if let Some(pb::tool_call::Tool::TaskToolCall(task)) =
                                     completion.tool_call().tool.as_ref()
                                 {
-                                    if let Some(pb::task_result::Result::Success(success)) =
-                                        task.result
-                                            .as_ref()
-                                            .and_then(|result| result.result.as_ref())
+                                    if let Some(pb::task_result::Result::Success(success)) = task
+                                        .result
+                                        .as_ref()
+                                        .and_then(|result| result.result.as_ref())
                                     {
                                         if success.is_background {
                                             if let Some(agent_id) = success

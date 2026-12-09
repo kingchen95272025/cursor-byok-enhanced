@@ -1,11 +1,5 @@
 //! Loads and validates process-level server configuration.
-use std::{
-    env, fs,
-    net::SocketAddr,
-    path::PathBuf,
-    sync::OnceLock,
-    time::Duration,
-};
+use std::{env, fs, net::SocketAddr, path::PathBuf, sync::OnceLock, time::Duration};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -38,7 +32,9 @@ pub fn managed_data_dir() -> Result<PathBuf> {
         Some(path) => {
             let path = PathBuf::from(path);
             if !path.is_absolute() {
-                return Err(Error::Config("CURSOR_BYOK_DATA_DIR must be absolute".into()));
+                return Err(Error::Config(
+                    "CURSOR_BYOK_DATA_DIR must be absolute".into(),
+                ));
             }
             path
         }

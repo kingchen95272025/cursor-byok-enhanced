@@ -794,7 +794,10 @@ fn spawn_run_request(
         );
         let mut completion_tool_call_ids = Vec::new();
         if let Some(pb::conversation_action::Action::BackgroundTaskCompletionAction(action)) =
-            request.action.as_ref().and_then(|action| action.action.as_ref())
+            request
+                .action
+                .as_ref()
+                .and_then(|action| action.action.as_ref())
         {
             let tool_call_ids = compile::finished_tool_call_ids(action);
             // A completion that was already accepted must not prepare another
@@ -899,10 +902,7 @@ fn spawn_run_request(
             if !matches!(delivery, CommandResult::StaleTarget) {
                 for tool_call_id in &completion_tool_call_ids {
                     registry
-                        .mark_background_completion(
-                            prepared.conversation_id.as_str(),
-                            tool_call_id,
-                        )
+                        .mark_background_completion(prepared.conversation_id.as_str(), tool_call_id)
                         .await;
                 }
             }
@@ -1042,48 +1042,48 @@ fn spawn_run_request(
                 .is_background_subagent(&parent_request_id, &agent_id)
                 .await
             {
-            let action = pb::BackgroundTaskCompletionAction {
-                completions: vec![pb::BackgroundTaskCompletion {
-                    task_id: parent_tool_call_id.clone(),
-                    kind: pb::BackgroundTaskKind::Subagent as i32,
-                    status: status as i32,
-                    title: "Subagent task".into(),
-                    detail: (!detail.is_empty()).then_some(detail),
-                    reason: pb::BackgroundTaskCompletionReason::TaskFinished as i32,
-                    subagent_id: (!agent_id.is_empty()).then_some(agent_id.clone()),
-                    tool_call_id: Some(parent_tool_call_id),
+                let action = pb::BackgroundTaskCompletionAction {
+                    completions: vec![pb::BackgroundTaskCompletion {
+                        task_id: parent_tool_call_id.clone(),
+                        kind: pb::BackgroundTaskKind::Subagent as i32,
+                        status: status as i32,
+                        title: "Subagent task".into(),
+                        detail: (!detail.is_empty()).then_some(detail),
+                        reason: pb::BackgroundTaskCompletionReason::TaskFinished as i32,
+                        subagent_id: (!agent_id.is_empty()).then_some(agent_id.clone()),
+                        tool_call_id: Some(parent_tool_call_id),
+                        ..Default::default()
+                    }],
                     ..Default::default()
-                }],
-                ..Default::default()
-            };
-            registry
-                .clear_background_subagent(&parent_request_id, &agent_id)
-                .await;
-            match registry.transport(&parent_request_id).await {
-                Some(parent_handle) => {
-                    match parent_handle
-                        .command(TransportCommand::WakeBackgroundCompletion {
-                            action: Box::new(action),
-                        })
-                        .await
-                    {
-                        Ok(()) => tracing::info!(
-                            parent_request_id = %parent_request_id,
-                            subagent_id = %agent_id,
-                            "background completion delivered to parent"
-                        ),
-                        Err(error) => tracing::warn!(
-                            parent_request_id = %parent_request_id,
-                            %error,
-                            "parent transport rejected background completion"
-                        ),
+                };
+                registry
+                    .clear_background_subagent(&parent_request_id, &agent_id)
+                    .await;
+                match registry.transport(&parent_request_id).await {
+                    Some(parent_handle) => {
+                        match parent_handle
+                            .command(TransportCommand::WakeBackgroundCompletion {
+                                action: Box::new(action),
+                            })
+                            .await
+                        {
+                            Ok(()) => tracing::info!(
+                                parent_request_id = %parent_request_id,
+                                subagent_id = %agent_id,
+                                "background completion delivered to parent"
+                            ),
+                            Err(error) => tracing::warn!(
+                                parent_request_id = %parent_request_id,
+                                %error,
+                                "parent transport rejected background completion"
+                            ),
+                        }
                     }
+                    None => tracing::info!(
+                        parent_request_id = %parent_request_id,
+                        "parent transport already closed; background completion skipped"
+                    ),
                 }
-                None => tracing::info!(
-                    parent_request_id = %parent_request_id,
-                    "parent transport already closed; background completion skipped"
-                ),
-            }
             } else {
                 tracing::info!(
                     parent_request_id = %parent_request_id,

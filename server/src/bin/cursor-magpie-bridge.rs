@@ -1,22 +1,42 @@
 //! Headless Cursor protocol bridge. No desktop/account writes or management API.
-use std::{path::PathBuf, sync::Arc, time::Duration};
-use cursor_server::{api, config, cursor::{prompting::{PromptAssets, PromptCompiler}, transport::TransportRegistry}, local_app::CursorHarness, model::ModelConfigInput, network::NetworkClients, plugin::{PluginRegistry, PluginRuntime}, provider::ProviderRouter, search::WebCache, store::Store};
+use cursor_server::{
+    api, config,
+    cursor::{
+        prompting::{PromptAssets, PromptCompiler},
+        transport::TransportRegistry,
+    },
+    local_app::CursorHarness,
+    model::ModelConfigInput,
+    network::NetworkClients,
+    plugin::{PluginRegistry, PluginRuntime},
+    provider::ProviderRouter,
+    search::WebCache,
+    store::Store,
+};
 use serde::Deserialize;
 use serde_json::json;
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Deserialize)]
-struct Connection { gateway: String, key: String, model: String, models: Vec<BridgeModel> }
+struct Connection {
+    gateway: String,
+    key: String,
+    model: String,
+    models: Vec<BridgeModel>,
+}
 #[derive(Deserialize)]
 struct BridgeModel {
     id: String,
-    #[serde(default)] name: String,
+    #[serde(default)]
+    name: String,
     context: Option<u64>,
     // Per-model request format, injected by the supervisor from
     // bridge-settings.json `modelEndpoints`. Absent/empty means "keep the
     // bridge default", so a distributed plugin never changes behaviour until
     // the user explicitly picks a format.
-    #[serde(default)] endpoint: String,
+    #[serde(default)]
+    endpoint: String,
 }
 
 /// Cursor 的模型选择器只显示第一段名称（如 "Opus"），
@@ -32,10 +52,18 @@ fn short_name(name: &str, id: &str) -> String {
 fn catalogue(bytes: &[u8]) -> Result<Vec<ModelConfigInput>, Box<dyn std::error::Error>> {
     let c: Connection = serde_json::from_slice(bytes)?;
     let url = url::Url::parse(&c.gateway)?;
-    if url.scheme() != "http" || !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+    if url.scheme() != "http"
+        || !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return Err("only a loopback Magpie gateway is supported".into());
     }
-    if c.key.trim().is_empty() || !c.models.iter().any(|m| m.id == c.model) { return Err("missing gateway key or selected model".into()); }
+    if c.key.trim().is_empty() || !c.models.iter().any(|m| m.id == c.model) {
+        return Err("missing gateway key or selected model".into());
+    }
     let mut models = c.models;
     models.sort_by_key(|m| m.id != c.model);
     let mut seen = std::collections::HashSet::new();
@@ -99,10 +127,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     // A dedicated directory is mandatory: never open the desktop BYOK database.
-    if std::env::var_os("CURSOR_BYOK_DATA_DIR").is_none() { return Err("CURSOR_BYOK_DATA_DIR is required".into()); }
+    if std::env::var_os("CURSOR_BYOK_DATA_DIR").is_none() {
+        return Err("CURSOR_BYOK_DATA_DIR is required".into());
+    }
     if argument.as_deref() == Some("--init-ca") {
         let state = cursor_server::local_app::initialize_bridge_ca()?;
-        println!("{}", json!({"ca":state, "certificate":config::managed_data_dir()?.join("ca/ca.crt")}));
+        println!(
+            "{}",
+            json!({"ca":state, "certificate":config::managed_data_dir()?.join("ca/ca.crt")})
+        );
         return Ok(());
     }
     let path = PathBuf::from(argument.unwrap());
@@ -115,7 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = if lite {
         Store::connect_lite().await?
     } else {
-        Store::connect(&format!("sqlite://{}",root.join("bridge.db").display())).await?
+        Store::connect(&format!("sqlite://{}", root.join("bridge.db").display())).await?
     };
     store.replace_bridge_models(&inputs).await?;
     if lite {
@@ -123,17 +156,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Cursor keeps using the old http.proxy until it restarts. Reuse the
         // port the supervisor observed last time; a busy port still falls back
         // to a random one inside the proxy listener.
-        if let Some(port) = std::env::var("CURSOR_BRIDGE_PROXY_PORT").ok()
+        if let Some(port) = std::env::var("CURSOR_BRIDGE_PROXY_PORT")
+            .ok()
             .and_then(|value| value.parse::<u16>().ok())
             .filter(|port| *port != 0)
         {
             store.set_proxy_port(port).await?;
         }
     }
-    let plugins = PluginRegistry::managed(store.clone(), PluginRuntime::managed()?, "1.0.1".into())?;
+    let plugins =
+        PluginRegistry::managed(store.clone(), PluginRuntime::managed()?, "1.0.1".into())?;
     let clients = NetworkClients::new(store.clone());
-    let provider = Arc::new(ProviderRouter::new(store.clone(),plugins.clone(),clients.clone(),Duration::from_secs(3600),Duration::from_secs(1800)));
-    let registry = TransportRegistry::with_plugins(store.clone(),provider,PromptCompiler::new(PromptAssets::embedded()?),WebCache::managed()?,plugins,root.join("rules"));
+    let provider = Arc::new(ProviderRouter::new(
+        store.clone(),
+        plugins.clone(),
+        clients.clone(),
+        Duration::from_secs(3600),
+        Duration::from_secs(1800),
+    ));
+    let registry = TransportRegistry::with_plugins(
+        store.clone(),
+        provider,
+        PromptCompiler::new(PromptAssets::embedded()?),
+        WebCache::managed()?,
+        plugins,
+        root.join("rules"),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     registry.web_cache().set_service_addr(address);
@@ -144,7 +192,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 额外路由。
     let merge_official_models =
         std::env::var("CURSOR_BRIDGE_OFFICIAL_MODELS").as_deref() == Ok("1");
-    let mut router = api::router(registry.clone(),clients)?;
+    let mut router = api::router(registry.clone(), clients)?;
     if !merge_official_models {
         router = router.layer(axum::Extension(
             cursor_server::cursor::services::model_catalog::LocalCatalogOnly,
@@ -156,8 +204,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let proxy = harness.start_proxy_only().await?;
     let shutdown = CancellationToken::new();
     let cancel = shutdown.clone();
-    let server = tokio::spawn(async move { axum::serve(listener,router).with_graceful_shutdown(async move {cancel.cancelled().await}).await });
-    println!("{}",json!({"event":"ready","proxy":proxy,"backend":format!("http://{address}"),"models":inputs.len(),"mode":if lite{"lite"}else{"default"}}));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move { cancel.cancelled().await })
+            .await
+    });
+    println!(
+        "{}",
+        json!({"event":"ready","proxy":proxy,"backend":format!("http://{address}"),"models":inputs.len(),"mode":if lite{"lite"}else{"default"}})
+    );
     // The supervisor owns stdin. Its death must not leave an orphan TLS proxy.
     let parent_closed = CancellationToken::new();
     let parent_signal = parent_closed.clone();
@@ -170,7 +225,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut interval = tokio::time::interval(Duration::from_secs(2));
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut signal) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
             signal.recv().await;
         }
     };
@@ -202,52 +259,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     harness.stop_proxy_only().await;
     registry.shutdown().await;
     shutdown.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(10),server).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), server).await;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn config() -> serde_json::Value { json!({"gateway":"http://127.0.0.1:3425/v1","key":"test-only","model":"p/b","models":[{"id":"p/a","name":"A","context":200000},{"id":"p/b","name":"B"}]}) }
+    fn config() -> serde_json::Value {
+        json!({"gateway":"http://127.0.0.1:3425/v1","key":"test-only","model":"p/b","models":[{"id":"p/a","name":"A","context":200000},{"id":"p/b","name":"B"}]})
+    }
     #[test]
     fn selected_model_first_and_route_preserved() {
-        let models=catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
-        assert_eq!(models[0].model_id,"p/b");
-        assert_eq!(models[1].context_window_tokens,Some(200000));
-        assert_eq!(models[0].base_url,"http://127.0.0.1:3425/v1");
-        assert_eq!(models[0].api_key,"test-only");
+        let models = catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
+        assert_eq!(models[0].model_id, "p/b");
+        assert_eq!(models[1].context_window_tokens, Some(200000));
+        assert_eq!(models[0].base_url, "http://127.0.0.1:3425/v1");
+        assert_eq!(models[0].api_key, "test-only");
     }
     #[test]
     fn rejects_remote_and_duplicate_models() {
-        let mut c=config();c["gateway"]=json!("http://evil.example/v1");assert!(catalogue(&serde_json::to_vec(&c).unwrap()).is_err());
-        let mut c=config();c["models"]=json!([{"id":"p/b"},{"id":"p/b"}]);assert!(catalogue(&serde_json::to_vec(&c).unwrap()).is_err());
+        let mut c = config();
+        c["gateway"] = json!("http://evil.example/v1");
+        assert!(catalogue(&serde_json::to_vec(&c).unwrap()).is_err());
+        let mut c = config();
+        c["models"] = json!([{"id":"p/b"},{"id":"p/b"}]);
+        assert!(catalogue(&serde_json::to_vec(&c).unwrap()).is_err());
     }
     #[tokio::test]
     async fn catalogue_update_is_atomic_and_retains_last_valid_models() {
-        let dir=tempfile::tempdir().unwrap();
-        let store=Store::connect(&format!("sqlite://{}",dir.path().join("test.db").display())).await.unwrap();
-        let inputs=catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        let inputs = catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
         store.replace_bridge_models(&inputs).await.unwrap();
-        let duplicate=vec![inputs[0].clone(),inputs[0].clone()];
+        let duplicate = vec![inputs[0].clone(), inputs[0].clone()];
         assert!(store.replace_bridge_models(&duplicate).await.is_err());
-        assert_eq!(store.models().await.unwrap().len(),2);
-        let mut invalid=inputs.clone();invalid[1].api_key="".into();
+        assert_eq!(store.models().await.unwrap().len(), 2);
+        let mut invalid = inputs.clone();
+        invalid[1].api_key = "".into();
         assert!(store.replace_bridge_models(&invalid).await.is_err());
-        assert_eq!(store.models().await.unwrap().len(),2);
+        assert_eq!(store.models().await.unwrap().len(), 2);
         store.replace_bridge_models(&inputs[..1]).await.unwrap();
-        assert_eq!(store.models().await.unwrap().len(),1);
+        assert_eq!(store.models().await.unwrap().len(), 1);
     }
     #[tokio::test]
     async fn lite_store_keeps_its_schema_in_shared_memory() {
-        let store=Store::connect_lite().await.unwrap();
-        let inputs=catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
+        let store = Store::connect_lite().await.unwrap();
+        let inputs = catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
         store.replace_bridge_models(&inputs).await.unwrap();
         // Two concurrent queries may use different pool connections; both must
         // see the same in-memory database and its migrated schema.
-        let (a,b)=tokio::join!(store.models(),store.models());
-        assert_eq!(a.unwrap().len(),2);
-        assert_eq!(b.unwrap().len(),2);
+        let (a, b) = tokio::join!(store.models(), store.models());
+        assert_eq!(a.unwrap().len(), 2);
+        assert_eq!(b.unwrap().len(), 2);
         // The seeded service_settings row proves migrations ran in memory too.
         assert!(!store.detailed_logging().await.unwrap());
     }

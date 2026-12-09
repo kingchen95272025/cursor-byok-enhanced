@@ -871,10 +871,16 @@ mod tests {
         let bridge = AvailableModelsAddition::default().with_local_picker(true);
         // AvailableModels field 15 -> routed field 1 / hide field 5;
         // named field 2 / NoButton field 3. Empty NoButton must stay present.
-        assert_eq!(bridge.encode_to_vec(), [0x7a, 8, 0x0a, 2, 0x28, 1, 0x12, 2, 0x1a, 0]);
+        assert_eq!(
+            bridge.encode_to_vec(),
+            [0x7a, 8, 0x0a, 2, 0x28, 1, 0x12, 2, 0x1a, 0]
+        );
         let decoded = AvailableModelsAddition::decode(bridge.encode_to_vec().as_slice()).unwrap();
         assert!(decoded.display_configuration.is_some());
-        assert!(AvailableModelsAddition::default().with_local_picker(false).encode_to_vec().is_empty());
+        assert!(AvailableModelsAddition::default()
+            .with_local_picker(false)
+            .encode_to_vec()
+            .is_empty());
     }
 
     #[test]
@@ -942,36 +948,61 @@ mod tests {
             model_names: vec!["local-model-hash".into()],
             models: vec![available_model(&model())],
             ..Default::default()
-        }.with_local_picker(true).encode_to_vec();
+        }
+        .with_local_picker(true)
+        .encode_to_vec();
         let upstream = async {
             polled.store(true, Ordering::SeqCst);
             Ok(proxy::BufferedResponse {
                 status: StatusCode::OK,
                 headers: Default::default(),
                 body: AvailableModelsAddition {
-                    model_names: vec!["cursor-grok-4.7-high-fast".into(), "cursor-grok-4.6-high-fast".into()],
+                    model_names: vec![
+                        "cursor-grok-4.7-high-fast".into(),
+                        "cursor-grok-4.6-high-fast".into(),
+                    ],
                     models: vec![],
                     ..Default::default()
-                }.encode_to_vec().into(),
+                }
+                .encode_to_vec()
+                .into(),
             })
         };
-        let response = catalog_response(local, Some(Extension(LocalCatalogOnly)), upstream).await.unwrap();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let response = catalog_response(local, Some(Extension(LocalCatalogOnly)), upstream)
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let (_, payload) = unary_payload(&body).unwrap();
         let decoded = AvailableModelsAddition::decode(payload).unwrap();
         assert_eq!(decoded.model_names, vec!["local-model-hash"]);
-        assert!(!polled.load(Ordering::SeqCst), "bridge must not fetch a subscription catalogue");
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "bridge must not fetch a subscription catalogue"
+        );
     }
 
     #[tokio::test]
     async fn bridge_usable_catalogue_is_local_even_with_an_authenticated_request() {
-        let local = UsableModelsAddition { models: vec![usable_model(&model())] }.encode_to_vec();
+        let local = UsableModelsAddition {
+            models: vec![usable_model(&model())],
+        }
+        .encode_to_vec();
         let response = catalog_response(local, Some(Extension(LocalCatalogOnly)), async {
             panic!("upstream must not be polled, regardless of login or upstream response");
             #[allow(unreachable_code)]
-            Ok(proxy::BufferedResponse { status: StatusCode::OK, headers: Default::default(), body: Bytes::new() })
-        }).await.unwrap();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            Ok(proxy::BufferedResponse {
+                status: StatusCode::OK,
+                headers: Default::default(),
+                body: Bytes::new(),
+            })
+        })
+        .await
+        .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let (_, payload) = unary_payload(&body).unwrap();
         let decoded = UsableModelsAddition::decode(payload).unwrap();
         assert_eq!(decoded.models.len(), 1);
@@ -980,29 +1011,68 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_byok_keeps_the_upstream_catalogue() {
-        let local = AvailableModelsAddition { model_names: vec!["local".into()], models: vec![], ..Default::default() }.encode_to_vec();
+        let local = AvailableModelsAddition {
+            model_names: vec!["local".into()],
+            models: vec![],
+            ..Default::default()
+        }
+        .encode_to_vec();
         let response = catalog_response(local, None, async {
-            Ok(proxy::BufferedResponse { status: StatusCode::OK, headers: Default::default(),
-                body: AvailableModelsAddition { model_names: vec!["official".into()], models: vec![], ..Default::default() }.encode_to_vec().into() })
-        }).await.unwrap();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            Ok(proxy::BufferedResponse {
+                status: StatusCode::OK,
+                headers: Default::default(),
+                body: AvailableModelsAddition {
+                    model_names: vec!["official".into()],
+                    models: vec![],
+                    ..Default::default()
+                }
+                .encode_to_vec()
+                .into(),
+            })
+        })
+        .await
+        .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let (_, payload) = unary_payload(&body).unwrap();
-        assert_eq!(AvailableModelsAddition::decode(payload).unwrap().model_names, vec!["official", "local"]);
+        assert_eq!(
+            AvailableModelsAddition::decode(payload)
+                .unwrap()
+                .model_names,
+            vec!["official", "local"]
+        );
     }
 
     #[tokio::test]
     async fn merge_failure_falls_back_to_the_local_catalogue() {
         // flags != 0 marks a compressed/terminal frame that cannot be merged.
         // Degrading to the local catalogue keeps the picker usable.
-        let local = AvailableModelsAddition { model_names: vec!["local".into()], models: vec![], ..Default::default() }.encode_to_vec();
+        let local = AvailableModelsAddition {
+            model_names: vec!["local".into()],
+            models: vec![],
+            ..Default::default()
+        }
+        .encode_to_vec();
         let response = catalog_response(local, None, async {
-            Ok(proxy::BufferedResponse { status: StatusCode::OK, headers: Default::default(),
-                body: Bytes::from_static(&[1, 0, 0, 0, 0]) })
-        }).await.unwrap();
+            Ok(proxy::BufferedResponse {
+                status: StatusCode::OK,
+                headers: Default::default(),
+                body: Bytes::from_static(&[1, 0, 0, 0, 0]),
+            })
+        })
+        .await
+        .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let (_, payload) = unary_payload(&body).unwrap();
-        assert_eq!(AvailableModelsAddition::decode(payload).unwrap().model_names, vec!["local"]);
+        assert_eq!(
+            AvailableModelsAddition::decode(payload)
+                .unwrap()
+                .model_names,
+            vec!["local"]
+        );
     }
-
 }

@@ -237,7 +237,11 @@ pub(super) fn compile_request_context_text(
             .as_ref()
             .map(|env| env.time_zone.as_str()),
     )?;
-    Ok(context::compile_context(request_context, &time.today, mcp_mode))
+    Ok(context::compile_context(
+        request_context,
+        &time.today,
+        mcp_mode,
+    ))
 }
 
 pub(super) fn compile_request_context(

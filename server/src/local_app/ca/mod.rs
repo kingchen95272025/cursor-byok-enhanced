@@ -225,7 +225,10 @@ fn is_installed(cert: &str) -> Result<bool> {
     for argv_file in linux_cursor_argv_files() {
         if let Ok(content) = fs::read_to_string(&argv_file) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(path) = value.get("certificate-authority").and_then(|value| value.as_str()) {
+                if let Some(path) = value
+                    .get("certificate-authority")
+                    .and_then(|value| value.as_str())
+                {
                     if fs::read_to_string(path)
                         .map(|text| text.trim() == cert.trim())
                         .unwrap_or(false)
@@ -241,7 +244,10 @@ fn is_installed(cert: &str) -> Result<bool> {
     if let Some(data_dir) = std::env::var_os("CURSOR_BYOK_DATA_DIR").map(PathBuf::from) {
         if let Ok(content) = fs::read_to_string(data_dir.join("ca/trusted.json")) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
-                let digest = value.get("sha256").and_then(|value| value.as_str()).unwrap_or_default();
+                let digest = value
+                    .get("sha256")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default();
                 if !digest.is_empty() && digest.eq_ignore_ascii_case(&cert_sha256(cert.trim())) {
                     return Ok(true);
                 }

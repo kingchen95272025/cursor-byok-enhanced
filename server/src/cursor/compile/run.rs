@@ -442,9 +442,13 @@ fn action(
     };
     match action {
         pb::conversation_action::Action::UserMessageAction(action) => {
-            let mut user = action.user_message.as_ref().ok_or_else(|| {
-                Error::Protocol("Cursor user message action has no UserMessage".into())
-            })?.clone();
+            let mut user = action
+                .user_message
+                .as_ref()
+                .ok_or_else(|| {
+                    Error::Protocol("Cursor user message action has no UserMessage".into())
+                })?
+                .clone();
             let mode = if user.mode == pb::AgentMode::Unspecified as i32 {
                 conversation_mode.unwrap_or(user.mode)
             } else {
@@ -454,10 +458,8 @@ fn action(
                 // Agent-host runs do not assign message ids. Derive one from the
                 // text so a retried append stays idempotent instead of creating
                 // a duplicate turn.
-                user.message_id = format!(
-                    "local:{}",
-                    BlobId::digest(user.text.as_bytes()).to_base64()
-                );
+                user.message_id =
+                    format!("local:{}", BlobId::digest(user.text.as_bytes()).to_base64());
             }
             if user.text.trim() == "/summarize" {
                 return Ok(ActionProjection {

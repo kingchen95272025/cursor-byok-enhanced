@@ -7,7 +7,9 @@ pub enum RunFinish {
     /// The model turn ended and the transport waits for the next client
     /// action. `final_text` carries the assistant's last answer so a finished
     /// background subagent can hand its result to the parent conversation.
-    TurnCompleted { final_text: String },
+    TurnCompleted {
+        final_text: String,
+    },
     Transport(TransportFinish),
 }
 
