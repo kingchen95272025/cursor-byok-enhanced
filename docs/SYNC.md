@@ -72,6 +72,7 @@ git diff "$BASE"..HEAD -- \
 
 - 文档（`README*`、`docs/`、`UPSTREAM.md`、`CHANGELOG.md`）不进入补丁；
 - `Cargo.lock` 只随 Linux 补丁导出，因为它只为 vendored OpenSSL 服务；
+- 当前 `server/Cargo.toml` 的差异也全部是 Linux 相关（`cfg(target_os = "linux")` 下的 openssl-sys）。若未来新增通用依赖，`Cargo.toml` 需要按 hunk 拆分，不能整文件塞进 Linux 补丁；
 - 本仓库包含一次 rustfmt 与一次 clippy 修复提交，导出时一并进入补丁，保证插件侧源码同样 fmt/clippy 干净。
 
 ### 4. 在干净检出上验证补丁
