@@ -21,6 +21,49 @@ struct AvailableModelsAddition {
     model_names: Vec<String>,
     #[prost(message, repeated, tag = "2")]
     models: Vec<AvailableModel>,
+    #[prost(message, optional, tag = "15")]
+    display_configuration: Option<ModelPickerDisplayConfiguration>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct ModelPickerDisplayConfiguration {
+    #[prost(message, optional, tag = "1")]
+    routed_model_view_config: Option<RoutedModelViewConfig>,
+    #[prost(message, optional, tag = "2")]
+    named_models_view_config: Option<NamedModelsViewConfig>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct RoutedModelViewConfig {
+    #[prost(bool, optional, tag = "5")]
+    hide_routed_model_view: Option<bool>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct NamedModelsViewConfig {
+    #[prost(message, optional, tag = "3")]
+    named_view_to_routed_model_view_no_button: Option<NoAutoButton>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct NoAutoButton {}
+
+impl AvailableModelsAddition {
+    fn with_local_picker(mut self, local_only: bool) -> Self {
+        if local_only {
+            // Cursor otherwise supplies its built-in Auto display configuration.
+            // Explicit NoButton also clears a previously cached Auto toggle/button.
+            self.display_configuration = Some(ModelPickerDisplayConfiguration {
+                routed_model_view_config: Some(RoutedModelViewConfig {
+                    hide_routed_model_view: Some(true),
+                }),
+                named_models_view_config: Some(NamedModelsViewConfig {
+                    named_view_to_routed_model_view_no_button: Some(NoAutoButton {}),
+                }),
+            });
+        }
+        self
+    }
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -246,9 +289,14 @@ fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> 
     contexts
 }
 
+/// Restrict a dedicated bridge to its own provider catalogue.
+#[derive(Clone, Copy)]
+pub struct LocalCatalogOnly;
+
 pub async fn available_models(
     State(registry): State<TransportRegistry>,
     Extension(proxy): Extension<CursorProxy>,
+    local_only: Option<Extension<LocalCatalogOnly>>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     let models = registry.store().models().await?;
@@ -270,20 +318,17 @@ pub async fn available_models(
             .chain(plugin_models.iter().map(|model| model.id.clone()))
             .collect(),
         models: available_models,
+        ..Default::default()
     }
+    .with_local_picker(local_only.is_some())
     .encode_to_vec();
-    match proxy::forward_buffered(&proxy, request).await {
-        Ok(upstream) => merge_response(upstream, local),
-        Err(error) => {
-            tracing::warn!(%error, "Cursor AvailableModels upstream unavailable; using local catalog");
-            Ok(local_response(local))
-        }
-    }
+    catalog_response(local, local_only, proxy::forward_buffered(&proxy, request)).await
 }
 
 pub async fn usable_models(
     State(registry): State<TransportRegistry>,
     Extension(proxy): Extension<CursorProxy>,
+    local_only: Option<Extension<LocalCatalogOnly>>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     let models = registry.store().models().await?;
@@ -304,13 +349,7 @@ pub async fn usable_models(
             .collect(),
     }
     .encode_to_vec();
-    match proxy::forward_buffered(&proxy, request).await {
-        Ok(upstream) => merge_response(upstream, local),
-        Err(error) => {
-            tracing::warn!(%error, "Cursor GetUsableModels upstream unavailable; using local catalog");
-            Ok(local_response(local))
-        }
-    }
+    catalog_response(local, local_only, proxy::forward_buffered(&proxy, request)).await
 }
 
 pub async fn default_model_for_cli(
@@ -398,6 +437,31 @@ fn default_model_nudge_response(
             .chain(plugin_models.iter().map(|model| model.id.clone()))
             .collect(),
         conversion_model_override: String::new(),
+    }
+}
+
+async fn catalog_response(
+    local: Vec<u8>,
+    local_only: Option<Extension<LocalCatalogOnly>>,
+    upstream: impl std::future::Future<Output = Result<proxy::BufferedResponse>>,
+) -> Result<Response<Body>> {
+    if local_only.is_some() {
+        return Ok(local_response(local));
+    }
+    match upstream.await {
+        // 合并失败（压缩帧、无法解析的上游报文等）不能把 500 抛给 Cursor，
+        // 否则模型菜单会整体不可用；保留本地目录是安全降级。
+        Ok(upstream) => match merge_response(upstream, local.clone()) {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                tracing::warn!(%error, "Cursor catalog merge failed; using local catalog");
+                Ok(local_response(local))
+            }
+        },
+        Err(error) => {
+            tracing::warn!(%error, "Cursor catalog upstream unavailable; using local catalog");
+            Ok(local_response(local))
+        }
     }
 }
 
@@ -803,6 +867,17 @@ mod tests {
     }
 
     #[test]
+    fn bridge_picker_hides_auto_using_cursor_wire_fields() {
+        let bridge = AvailableModelsAddition::default().with_local_picker(true);
+        // AvailableModels field 15 -> routed field 1 / hide field 5;
+        // named field 2 / NoButton field 3. Empty NoButton must stay present.
+        assert_eq!(bridge.encode_to_vec(), [0x7a, 8, 0x0a, 2, 0x28, 1, 0x12, 2, 0x1a, 0]);
+        let decoded = AvailableModelsAddition::decode(bridge.encode_to_vec().as_slice()).unwrap();
+        assert!(decoded.display_configuration.is_some());
+        assert!(AvailableModelsAddition::default().with_local_picker(false).encode_to_vec().is_empty());
+    }
+
+    #[test]
     fn cli_model_details_use_local_routing_credentials() {
         let details = usable_model(&model());
         assert_eq!(details.model_id, "local-model-hash");
@@ -859,4 +934,75 @@ mod tests {
             vec!["local-model-hash"]
         );
     }
+    #[tokio::test]
+    async fn bridge_catalogue_excludes_subscription_models_without_polling_upstream() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let polled = AtomicBool::new(false);
+        let local = AvailableModelsAddition {
+            model_names: vec!["local-model-hash".into()],
+            models: vec![available_model(&model())],
+            ..Default::default()
+        }.with_local_picker(true).encode_to_vec();
+        let upstream = async {
+            polled.store(true, Ordering::SeqCst);
+            Ok(proxy::BufferedResponse {
+                status: StatusCode::OK,
+                headers: Default::default(),
+                body: AvailableModelsAddition {
+                    model_names: vec!["cursor-grok-4.7-high-fast".into(), "cursor-grok-4.6-high-fast".into()],
+                    models: vec![],
+                    ..Default::default()
+                }.encode_to_vec().into(),
+            })
+        };
+        let response = catalog_response(local, Some(Extension(LocalCatalogOnly)), upstream).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let (_, payload) = unary_payload(&body).unwrap();
+        let decoded = AvailableModelsAddition::decode(payload).unwrap();
+        assert_eq!(decoded.model_names, vec!["local-model-hash"]);
+        assert!(!polled.load(Ordering::SeqCst), "bridge must not fetch a subscription catalogue");
+    }
+
+    #[tokio::test]
+    async fn bridge_usable_catalogue_is_local_even_with_an_authenticated_request() {
+        let local = UsableModelsAddition { models: vec![usable_model(&model())] }.encode_to_vec();
+        let response = catalog_response(local, Some(Extension(LocalCatalogOnly)), async {
+            panic!("upstream must not be polled, regardless of login or upstream response");
+            #[allow(unreachable_code)]
+            Ok(proxy::BufferedResponse { status: StatusCode::OK, headers: Default::default(), body: Bytes::new() })
+        }).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let (_, payload) = unary_payload(&body).unwrap();
+        let decoded = UsableModelsAddition::decode(payload).unwrap();
+        assert_eq!(decoded.models.len(), 1);
+        assert_eq!(decoded.models[0].model_id, "local-model-hash");
+    }
+
+    #[tokio::test]
+    async fn ordinary_byok_keeps_the_upstream_catalogue() {
+        let local = AvailableModelsAddition { model_names: vec!["local".into()], models: vec![], ..Default::default() }.encode_to_vec();
+        let response = catalog_response(local, None, async {
+            Ok(proxy::BufferedResponse { status: StatusCode::OK, headers: Default::default(),
+                body: AvailableModelsAddition { model_names: vec!["official".into()], models: vec![], ..Default::default() }.encode_to_vec().into() })
+        }).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let (_, payload) = unary_payload(&body).unwrap();
+        assert_eq!(AvailableModelsAddition::decode(payload).unwrap().model_names, vec!["official", "local"]);
+    }
+
+    #[tokio::test]
+    async fn merge_failure_falls_back_to_the_local_catalogue() {
+        // flags != 0 marks a compressed/terminal frame that cannot be merged.
+        // Degrading to the local catalogue keeps the picker usable.
+        let local = AvailableModelsAddition { model_names: vec!["local".into()], models: vec![], ..Default::default() }.encode_to_vec();
+        let response = catalog_response(local, None, async {
+            Ok(proxy::BufferedResponse { status: StatusCode::OK, headers: Default::default(),
+                body: Bytes::from_static(&[1, 0, 0, 0, 0]) })
+        }).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let (_, payload) = unary_payload(&body).unwrap();
+        assert_eq!(AvailableModelsAddition::decode(payload).unwrap().model_names, vec!["local"]);
+    }
+
 }

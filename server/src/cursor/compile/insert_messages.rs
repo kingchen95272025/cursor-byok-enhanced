@@ -1,7 +1,10 @@
 //! Compiles non-interrupting runtime information into append-only Messages.
 use std::collections::BTreeMap;
 
-use crate::{cursor::protocol::proto::agent::v1 as pb, Error, Result};
+use crate::{
+    cursor::{protocol::proto::agent::v1 as pb, services::blob_sync::BlobSynchronizer},
+    Error, Result,
+};
 
 pub(super) const FOLLOW_UP: &str = concat!(
     "Perform any necessary follow-up actions in response to the subagent completion above. ",
@@ -26,19 +29,39 @@ pub(super) struct Projection {
     pub turn_user: pb::UserMessage,
 }
 
-pub(super) fn project(
+/// Tool call ids of the entries that actually finish a task. Progress and
+/// reparenting notices share the tool call id with the real finish, so they
+/// must never consume its deduplication slot.
+pub(crate) fn finished_tool_call_ids(
     action: &pb::BackgroundTaskCompletionAction,
-    mode: i32,
-) -> Result<Projection> {
+) -> Vec<&str> {
+    action
+        .completions
+        .iter()
+        .filter(|completion| {
+            completion.reason == pb::BackgroundTaskCompletionReason::TaskFinished as i32
+        })
+        .filter_map(|completion| {
+            completion
+                .tool_call_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+        })
+        .collect()
+}
+
+/// Validates the shape of a completion batch without touching conversation
+/// state. Runs before any deduplication slot is taken, so a rejected batch
+/// never blocks the client's corrected retry.
+pub(crate) fn validate_background_completion_structure(
+    action: &pb::BackgroundTaskCompletionAction,
+) -> Result<()> {
     if action.completions.is_empty() {
         return Err(Error::Protocol(
             "background task completion action contains no completion".into(),
         ));
     }
-
-    let mut completions = BTreeMap::new();
-    let mut has_shell = false;
-    let mut has_subagent = false;
+    let mut seen = std::collections::HashSet::new();
     for completion in &action.completions {
         let kind = pb::BackgroundTaskKind::try_from(completion.kind).map_err(|_| {
             Error::Protocol(format!("unknown background task kind: {}", completion.kind))
@@ -66,27 +89,6 @@ pub(super) fn project(
                 "background task completion requires task_id and title".into(),
             ));
         }
-        let agent_id = match kind {
-            pb::BackgroundTaskKind::Shell => {
-                has_shell = true;
-                None
-            }
-            pb::BackgroundTaskKind::Subagent => {
-                has_subagent = true;
-                Some(
-                    completion
-                        .subagent_id
-                        .as_deref()
-                        .filter(|id| !id.is_empty())
-                        .ok_or_else(|| {
-                            Error::Protocol(
-                                "background subagent completion has no subagent_id".into(),
-                            )
-                        })?,
-                )
-            }
-            pb::BackgroundTaskKind::Unspecified => unreachable!(),
-        };
         let tool_call_id = completion
             .tool_call_id
             .as_deref()
@@ -94,9 +96,76 @@ pub(super) fn project(
             .ok_or_else(|| {
                 Error::Protocol("background task completion has no tool_call_id".into())
             })?;
-        let task_identity = agent_id.unwrap_or(&completion.task_id);
+        if !seen.insert((kind.as_str_name(), tool_call_id)) {
+            return Err(Error::Protocol(format!(
+                "duplicate background task completion: {}:{tool_call_id}",
+                kind.as_str_name()
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn project(
+    action: &pb::BackgroundTaskCompletionAction,
+    mode: i32,
+    resolve_subagent_id: impl Fn(&str) -> Option<String>,
+) -> Result<Projection> {
+    validate_background_completion_structure(action)?;
+
+    let mut completions = BTreeMap::new();
+    let mut has_shell = false;
+    let mut has_subagent = false;
+    for completion in &action.completions {
+        let kind = pb::BackgroundTaskKind::try_from(completion.kind).map_err(|_| {
+            Error::Protocol(format!("unknown background task kind: {}", completion.kind))
+        })?;
+        let reason =
+            pb::BackgroundTaskCompletionReason::try_from(completion.reason).map_err(|_| {
+                Error::Protocol(format!(
+                    "unknown background task completion reason: {}",
+                    completion.reason
+                ))
+            })?;
+        if reason != pb::BackgroundTaskCompletionReason::TaskFinished {
+            continue;
+        }
+        let tool_call_id = completion
+            .tool_call_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                Error::Protocol("background task completion has no tool_call_id".into())
+            })?;
+        let agent_id = match kind {
+            pb::BackgroundTaskKind::Shell => {
+                has_shell = true;
+                None
+            }
+            pb::BackgroundTaskKind::Subagent => {
+                has_subagent = true;
+                // The client may omit the child id on a retry. The parent
+                // checkpoint already bound this tool call to a subagent when
+                // the Task call was dispatched, so recover it before rejecting
+                // the notification.
+                let provided = completion
+                    .subagent_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
+                Some(provided.or_else(|| resolve_subagent_id(tool_call_id)).ok_or_else(
+                    || {
+                        Error::Protocol(
+                            "background subagent completion has no subagent_id".into(),
+                        )
+                    },
+                )?)
+            }
+            pb::BackgroundTaskKind::Unspecified => unreachable!(),
+        };
+        let task_identity = agent_id.as_deref().unwrap_or(&completion.task_id);
         let identity = format!("{}:{task_identity}:{tool_call_id}", kind.as_str_name());
-        let context = completion_context(completion, kind, agent_id)?;
+        let context = completion_context(completion, kind, agent_id.as_deref())?;
         if completions
             .insert(identity.clone(), (completion, context))
             .is_some()
@@ -139,6 +208,29 @@ pub(super) fn project(
             ..Default::default()
         },
     })
+}
+
+/// Compiles a completion notification into the message pair that resumes the
+/// parent conversation: the runtime event identity, the simulated user message
+/// Cursor renders, and the canonical message the model consumes.
+pub(crate) async fn compile_background_completion(
+    action: &pb::BackgroundTaskCompletionAction,
+    mode: i32,
+    request_context: &pb::RequestContext,
+    blobs: &BlobSynchronizer,
+    resolve_subagent_id: impl Fn(&str) -> Option<String>,
+) -> Result<(String, pb::UserMessage, crate::model::CanonicalMessage)> {
+    let projection = project(action, mode, resolve_subagent_id)?;
+    let event_id = projection.turn_user.message_id.clone();
+    let (message, _) = super::break_messages::compile_background(
+        event_id.clone(),
+        &projection.turn_user,
+        request_context,
+        &projection.context,
+        blobs,
+    )
+    .await?;
+    Ok((event_id, projection.turn_user, message))
 }
 
 fn status(completion: &pb::BackgroundTaskCompletion) -> Result<pb::BackgroundTaskStatus> {
@@ -206,5 +298,87 @@ fn status_name(status: pb::BackgroundTaskStatus) -> &'static str {
         pb::BackgroundTaskStatus::Error => "error",
         pb::BackgroundTaskStatus::Aborted => "aborted",
         pb::BackgroundTaskStatus::Unspecified => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn completion(
+        subagent_id: Option<&str>,
+        tool_call_id: &str,
+    ) -> pb::BackgroundTaskCompletion {
+        pb::BackgroundTaskCompletion {
+            task_id: "task-1".into(),
+            kind: pb::BackgroundTaskKind::Subagent as i32,
+            status: pb::BackgroundTaskStatus::Success as i32,
+            title: "Subagent task".into(),
+            reason: pb::BackgroundTaskCompletionReason::TaskFinished as i32,
+            subagent_id: subagent_id.map(str::to_string),
+            tool_call_id: Some(tool_call_id.into()),
+            ..Default::default()
+        }
+    }
+
+    fn action(
+        completions: Vec<pb::BackgroundTaskCompletion>,
+    ) -> pb::BackgroundTaskCompletionAction {
+        pb::BackgroundTaskCompletionAction {
+            completions,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn recovers_missing_subagent_id_from_parent_binding() {
+        let projection = project(
+            &action(vec![completion(None, "call-1")]),
+            pb::AgentMode::Agent as i32,
+            |tool_call_id| (tool_call_id == "call-1").then(|| "agent-1".into()),
+        )
+        .expect("the checkpoint binding should recover the child id");
+        assert!(projection.context.contains("agent_id: agent-1"));
+    }
+
+    #[test]
+    fn rejects_missing_subagent_id_without_parent_binding() {
+        let error = project(
+            &action(vec![completion(None, "call-1")]),
+            pb::AgentMode::Agent as i32,
+            |_| None,
+        )
+        .expect_err("an unbound completion must be rejected");
+        assert!(error.to_string().contains("no subagent_id"));
+    }
+
+    #[test]
+    fn only_finished_notifications_consume_the_dedup_slot() {
+        let mut progress = completion(Some("agent-1"), "call-1");
+        progress.reason = pb::BackgroundTaskCompletionReason::TaskProgress as i32;
+        let batch = action(vec![
+            progress,
+            completion(Some("agent-1"), "call-1"),
+        ]);
+        let ids = finished_tool_call_ids(&batch);
+        assert_eq!(
+            ids,
+            vec!["call-1"],
+            "a progress notice must not reserve the slot of the real finish"
+        );
+    }
+
+    #[test]
+    fn structure_rejects_duplicate_tool_calls_before_any_dedup_state() {
+        let error = validate_background_completion_structure(&action(vec![
+            completion(Some("agent-1"), "call-1"),
+            completion(Some("agent-1"), "call-1"),
+        ]))
+        .expect_err("a batch repeating a tool call must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate background task completion")
+        );
     }
 }

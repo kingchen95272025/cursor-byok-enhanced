@@ -14,7 +14,9 @@ use crate::{
             CheckpointBuilder,
         },
         compile::{
-            compile_injection, compile_user_message_action, CursorRunContext, RuntimeAction,
+            compile_background_completion, compile_injection, compile_user_message_action,
+            finished_tool_call_ids,
+            CursorRunContext, RuntimeAction,
         },
         prompting::PromptCompiler,
         protocol::events,
@@ -234,6 +236,17 @@ impl ConversationOutput {
                     }
                     RuntimeAction::UserMessage(action) => {
                         self.forward_user_message(
+                            action,
+                            active_round.as_ref(),
+                            &active_tool_calls,
+                            &completions,
+                            &mut interrupted_rounds,
+                            &mut interrupted_tool_calls,
+                        )
+                        .await?;
+                    }
+                    RuntimeAction::BackgroundCompletion(action) => {
+                        self.forward_background_completion(
                             action,
                             active_round.as_ref(),
                             &active_tool_calls,
@@ -555,6 +568,30 @@ impl ConversationOutput {
                                 self.handle
                                     .emit(&codec::tool_completed(call, &completion))?;
                                 presentation.tool_completed(&completion);
+                                if let Some(pb::tool_call::Tool::TaskToolCall(task)) =
+                                    completion.tool_call().tool.as_ref()
+                                {
+                                    if let Some(pb::task_result::Result::Success(success)) =
+                                        task.result
+                                            .as_ref()
+                                            .and_then(|result| result.result.as_ref())
+                                    {
+                                        if success.is_background {
+                                            if let Some(agent_id) = success
+                                                .agent_id
+                                                .as_deref()
+                                                .filter(|id| !id.is_empty())
+                                            {
+                                                self.registry
+                                                    .mark_background_subagent(
+                                                        &self.context.request_id,
+                                                        agent_id,
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             completed.insert(call_id.clone());
                             tool_round_settled = snapshot.status == ToolRoundStatus::Settled;
@@ -746,11 +783,19 @@ impl ConversationOutput {
                                     for _ in 0..3 {
                                         self.checkpoint.publish(&self.handle, &checkpoint).await?;
                                     }
-                                    return Ok(RunFinish::TurnCompleted);
+                                    return Ok(RunFinish::TurnCompleted {
+                                        final_text: response_text.clone(),
+                                    });
                                 }
                                 let checkpoints = final_checkpoint.take().ok_or_else(|| {
                                     Error::Protocol("Completed without final state".into())
                                 })?;
+                                // Always end the turn, even while a subagent keeps
+                                // running in the background. The client dispatches the
+                                // background completion as its own Run on a separate
+                                // transport; holding this turn open makes the composer
+                                // stay in a running state forever because the client
+                                // never reads the completion the bridge would push here.
                                 self.handle.emit(&events::turn_ended(turn_usage))?;
                                 self.checkpoint
                                     .publish(&self.handle, &checkpoints.staged)
@@ -762,7 +807,9 @@ impl ConversationOutput {
                                     ttft_breakdown: None,
                                     message: Some(pb::agent_server_message::Message::ConversationCheckpointUpdate(checkpoints.settled)),
                                 })?;
-                                Ok(RunFinish::TurnCompleted)
+                                Ok(RunFinish::TurnCompleted {
+                                    final_text: response_text.clone(),
+                                })
                             }
                             RunOutcome::Cancelled => {
                                 worker.abort();
@@ -863,6 +910,52 @@ impl ConversationOutput {
             },
         )
         .await
+    }
+
+    async fn forward_background_completion(
+        &mut self,
+        action: pb::BackgroundTaskCompletionAction,
+        active_round: Option<&ToolRoundId>,
+        active_tool_calls: &HashSet<String>,
+        completions: &HashMap<String, ToolCompletion>,
+        interrupted_rounds: &mut HashSet<ToolRoundId>,
+        interrupted_tool_calls: &mut HashSet<String>,
+    ) -> Result<()> {
+        // The completion may also arrive on an active stream, where no new
+        // RunRequest is prepared; persist the finished subagent state here so
+        // the next checkpoint does not keep reporting it as backgrounded.
+        self.checkpoint.record_subagent_completions(&action);
+        let (event_id, user_message, message) = compile_background_completion(
+            &action,
+            self.context.mode,
+            &self.context.request_context,
+            &self.blob_sync,
+            |tool_call_id| self.checkpoint.subagent_id_for_tool_call(tool_call_id),
+        )
+        .await?;
+        self.queue_injection(
+            format!("background-completion:{event_id}"),
+            Some(user_message),
+            message,
+            InjectionState {
+                active_round,
+                active_tool_calls,
+                completions,
+                interrupted_rounds,
+                interrupted_tool_calls,
+            },
+        )
+        .await?;
+        // The completion is now queued for the conversation. Only from this
+        // point on may a resend be treated as a duplicate: a rejected batch
+        // must never consume a deduplication slot.
+        let conversation_id = self.context.exec.conversation_id.clone();
+        for tool_call_id in finished_tool_call_ids(&action) {
+            self.registry
+                .mark_background_completion(&conversation_id, tool_call_id)
+                .await;
+        }
+        Ok(())
     }
 
     async fn forward_injection(

@@ -50,18 +50,23 @@ impl DecodedAppend {
     }
 
     pub fn is_background_task_completion(&self) -> bool {
-        let Some(agent::agent_client_message::Message::RunRequest(request)) =
-            self.message.message.as_ref()
+        self.background_completion_action().is_some()
+    }
+
+    pub fn background_completion_action(&self) -> Option<&agent::BackgroundTaskCompletionAction> {
+        let agent::agent_client_message::Message::RunRequest(request) =
+            self.message.message.as_ref()?
         else {
-            return false;
+            return None;
         };
-        matches!(
-            request
-                .action
-                .as_ref()
-                .and_then(|action| action.action.as_ref()),
-            Some(agent::conversation_action::Action::BackgroundTaskCompletionAction(_))
-        )
+        let agent::conversation_action::Action::BackgroundTaskCompletionAction(action) = request
+            .action
+            .as_ref()
+            .and_then(|action| action.action.as_ref())?
+        else {
+            return None;
+        };
+        Some(action)
     }
 
     pub fn trace_metadata(&self) -> serde_json::Value {
@@ -160,22 +165,35 @@ pub fn decode(request: &ai::BidiAppendRequest) -> Result<DecodedAppend> {
         .map(|id| id.request_id.as_str())
         .filter(|id| !id.is_empty())
         .ok_or_else(|| Error::Protocol("BidiAppend request_id is required".into()))?;
-    if !request.data_binary.is_empty() {
-        return Err(Error::Protocol(
-            "BidiAppend data_binary is not part of the captured protocol".into(),
-        ));
-    }
-    if request.data.is_empty() {
+    // Cursor 3.29+ sends the AgentClientMessage as raw protobuf bytes in
+    // `data_binary` (client gate `bidi_append_binary_encoding_disabled`
+    // defaults to off); Cursor 3.28 and earlier send hex in `data`.
+    // Accept either encoding so both client generations keep working.
+    let payload = if !request.data_binary.is_empty() {
+        request.data_binary.clone()
+    } else if !request.data.is_empty() {
+        hex::decode(&request.data)
+            .map_err(|error| Error::Protocol(format!("invalid BidiAppend hex: {error}")))?
+    } else {
         return Err(Error::Protocol(
             "BidiAppend contains no AgentClientMessage".into(),
         ));
-    }
-    let payload = hex::decode(&request.data)
-        .map_err(|error| Error::Protocol(format!("invalid BidiAppend hex: {error}")))?;
+    };
+    let message = match agent::AgentClientMessage::decode(payload.as_slice()) {
+        Ok(message) => message,
+        Err(error) => {
+            // 诊断用：解码失败时把原始报文落盘，便于对齐协议
+            let _ = std::fs::write(
+                std::env::temp_dir().join(format!("bidi-dump-{}.bin", request.append_seqno)),
+                &payload,
+            );
+            return Err(error.into());
+        }
+    };
     Ok(DecodedAppend {
         request_id: request_id.into(),
         seqno: request.append_seqno,
-        message: agent::AgentClientMessage::decode(payload.as_slice())?,
+        message,
     })
 }
 

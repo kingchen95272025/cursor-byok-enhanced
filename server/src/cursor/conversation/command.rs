@@ -4,7 +4,10 @@ use crate::{cursor::protocol::proto::agent::v1 as pb, Error};
 
 #[derive(Debug)]
 pub enum RunFinish {
-    TurnCompleted,
+    /// The model turn ended and the transport waits for the next client
+    /// action. `final_text` carries the assistant's last answer so a finished
+    /// background subagent can hand its result to the parent conversation.
+    TurnCompleted { final_text: String },
     Transport(TransportFinish),
 }
 
@@ -25,5 +28,14 @@ pub enum TransportCommand {
         generation: u64,
         finish: RunFinish,
     },
+    /// A finished background subagent hands its result back to the parent
+    /// conversation. The client does not always dispatch this completion on
+    /// its own, so the bridge drives the wake-up itself.
+    WakeBackgroundCompletion {
+        action: Box<pb::BackgroundTaskCompletionAction>,
+    },
+    /// A resend of a completion that was already accepted. The transport that
+    /// carried the resend ends normally without touching the original run.
+    FinishDuplicate,
     Disconnect,
 }

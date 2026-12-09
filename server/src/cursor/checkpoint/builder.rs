@@ -160,9 +160,8 @@ impl CheckpointBuilder {
         self.record_background_subagents(presentation);
         let root_ids = self.project_roots(messages).await?;
         let turn_ids = self.project_turns(mode, presentation).await?;
-        let (todo_ids, plan_id) = self.build_derived_state(messages).await?;
+        let (todo_ids, _plan_id) = self.build_derived_state(messages).await?;
         self.base.todos = todo_ids.iter().map(|id| id.as_bytes().to_vec()).collect();
-        self.base.plan = plan_id.as_ref().map(|id| id.as_bytes().to_vec());
         let communicate_update_states_by_parent_tool_call_id = self
             .parent_tool_call_id
             .as_ref()
@@ -257,6 +256,62 @@ impl CheckpointBuilder {
                     completion_reason: None,
                 },
             );
+        }
+    }
+
+    /// Resolves the subagent a Task tool call was bound to when it was
+    /// dispatched. A completion notification that arrives without a child id
+    /// can still be attributed through this binding instead of being rejected.
+    pub fn subagent_id_for_tool_call(&self, tool_call_id: &str) -> Option<String> {
+        self.base
+            .subagent_runs_by_parent_tool_call_id
+            .get(tool_call_id)
+            .and_then(|state| state.subagent_id.as_deref())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    }
+
+    /// Applies finished background-task notifications to the persisted
+    /// subagent run states. Without this the checkpoint keeps reporting
+    /// `Backgrounded` forever, which Cursor renders as "Stopped" even after a
+    /// subagent has completed.
+    pub fn record_subagent_completions(&mut self, action: &pb::BackgroundTaskCompletionAction) {
+        for completion in &action.completions {
+            if completion.kind != pb::BackgroundTaskKind::Subagent as i32
+                || completion.reason != pb::BackgroundTaskCompletionReason::TaskFinished as i32
+            {
+                continue;
+            }
+            let status = match pb::BackgroundTaskStatus::try_from(completion.status) {
+                Ok(pb::BackgroundTaskStatus::Success) => pb::SubagentRunStatus::Success,
+                Ok(pb::BackgroundTaskStatus::Error) => pb::SubagentRunStatus::Error,
+                Ok(pb::BackgroundTaskStatus::Aborted) => pb::SubagentRunStatus::Aborted,
+                _ => continue,
+            };
+            let Some(tool_call_id) = completion
+                .tool_call_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            let now = crate::cursor::tools::runtime::now_ms();
+            if let Some(state) = self
+                .base
+                .subagent_runs_by_parent_tool_call_id
+                .get_mut(tool_call_id)
+            {
+                state.status = status as i32;
+                state.completed_timestamp_ms = Some(now);
+                state.completion_reason = Some(completion.reason);
+                if let Some(agent_state) = completion
+                    .subagent_id
+                    .as_deref()
+                    .and_then(|id| self.base.subagent_states.get_mut(id))
+                {
+                    agent_state.last_used_timestamp_ms = now;
+                }
+            }
         }
     }
 

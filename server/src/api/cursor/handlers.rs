@@ -15,6 +15,7 @@ use crate::{
         run_sse,
     },
     cursor::{
+        conversation::TransportCommand,
         protocol::{
             connect,
             proto::{agent::v1 as agent, aiserver::v1 as ai},
@@ -236,6 +237,15 @@ async fn bidi_handler(
     let first_model = decoded.model_id().map(str::to_owned);
     let conversation_id = decoded.conversation_id().map(str::to_owned);
     let trace_metadata = decoded.trace_metadata();
+    tracing::info!(
+        request_id = %decoded.request_id,
+        conversation_id = conversation_id.as_deref().unwrap_or(""),
+        action = trace_metadata
+            .get("action_type")
+            .and_then(|value| value.as_str())
+            .unwrap_or("none"),
+        "bidi append received"
+    );
     let trace = registry.trace(&decoded.request_id);
     let local = if let Some(model_id) = decoded.model_id() {
         // 插件模型 ID 只在本地有意义,永远不转发到 Cursor 官方上游。
@@ -261,15 +271,16 @@ async fn bidi_handler(
     } else if registry.upstream(&decoded.request_id).await {
         false
     } else {
-        trace.resume();
-        trace.request(
-            "bidi_request",
-            body.clone(),
-            trace_outcome(trace_metadata, false, "missing_transport", None),
+        // Agent-host transports can open a stream with server-bound traffic
+        // (heartbeats, exec results) before any model-bearing RunRequest, and
+        // retries reuse a fresh request id after a failed append. Upstream
+        // streams always identify their model on the first append, so an
+        // unknown model-less stream is treated as local instead of rejected.
+        tracing::info!(
+            request_id = decoded.request_id,
+            "routing model-less append to BYOK provider"
         );
-        return Err(crate::Error::Protocol(
-            "first BidiAppend message must select a model".into(),
-        ));
+        true
     };
     if first_model.is_some() {
         trace.begin(
@@ -299,22 +310,158 @@ async fn bidi_handler(
         )
         .await;
     }
-    let parent = match parent_headers(&parts.headers) {
-        Ok(parent) => parent,
-        Err(error) => {
+    // A transport that already carries its parent does not need the parent
+    // headers repeated: Grok Build sends the follow-up appends of a completion
+    // stream (heartbeats, exec results) without them, and rejecting those would
+    // fail the whole wake-up run.
+    let parent_known = registry
+        .local(&decoded.request_id)
+        .await
+        .map(|handle| handle.parent().is_some())
+        .unwrap_or(false);
+    // Grok Build 3.33 sends a background completion with only the parent
+    // request headers; the parent tool call id travels in the completion body.
+    // Use it as the fallback so the completion reaches the parent transport
+    // instead of being rejected.
+    let completion_tool_call_id = background_completion_tool_call_id(&decoded);
+    let parent = if parent_known {
+        None
+    } else {
+        match parent_headers(&parts.headers, completion_tool_call_id) {
+            Ok(parent) => {
+                if completion_tool_call_id.is_some()
+                    && !parts
+                        .headers
+                        .contains_key("x-parent-agent-tool-call-id")
+                {
+                    tracing::info!(
+                        request_id = %decoded.request_id,
+                        conversation_id = conversation_id.as_deref().unwrap_or(""),
+                        completion_tool_call_id = completion_tool_call_id.unwrap_or(""),
+                        "parent tool call id supplied by background completion body"
+                    );
+                }
+                parent
+            }
+            Err(error) => {
+                tracing::warn!(
+                    request_id = %decoded.request_id,
+                    conversation_id = conversation_id.as_deref().unwrap_or(""),
+                    action = trace_metadata
+                        .get("action_type")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("none"),
+                    has_parent_request_id = parts.headers.contains_key("x-parent-request-id"),
+                    has_parent_tool_call_id = parts
+                        .headers
+                        .contains_key("x-parent-agent-tool-call-id"),
+                    has_root_parent_request_id = parts
+                        .headers
+                        .contains_key("x-root-parent-request-id"),
+                    direct_meta_parent_child_subagent = parts
+                        .headers
+                        .contains_key("x-direct-meta-parent-child-subagent"),
+                    completion_tool_call_id = completion_tool_call_id.unwrap_or(""),
+                    "rejecting bidi append with incomplete parent headers"
+                );
+                if decoded.is_background_task_completion() {
+                    // Grok Build dispatches a finished background task as its own
+                    // Run without any parent headers; the completion body carries
+                    // the tool call id. There is no parent transport to wake, so
+                    // run it on this transport instead of silently acknowledging
+                    // it: the client reads the follow-up from a fresh RunSSE and
+                    // otherwise retries the same completion for minutes.
+                    tracing::info!(
+                        request_id = %decoded.request_id,
+                        conversation_id = conversation_id.as_deref().unwrap_or(""),
+                        completion_tool_call_id = completion_tool_call_id.unwrap_or(""),
+                        "running client-dispatched background completion"
+                    );
+                    None
+                } else {
+                    trace.request(
+                        "bidi_request",
+                        body,
+                        trace_outcome(
+                            trace_metadata,
+                            false,
+                            "invalid_parent",
+                            Some(error.to_string()),
+                        ),
+                    );
+                    return Err(error);
+                }
+            }
+        }
+    };
+    // Validate the whole batch before touching any deduplication state: a
+    // batch rejected here must not consume the slot its corrected retry needs.
+    if let Some(action) = decoded.background_completion_action() {
+        if let Err(error) =
+            crate::cursor::compile::validate_background_completion_structure(action)
+        {
             trace.request(
                 "bidi_request",
                 body,
                 trace_outcome(
                     trace_metadata,
                     false,
-                    "invalid_parent",
+                    "invalid_completion",
                     Some(error.to_string()),
                 ),
             );
             return Err(error);
         }
-    };
+    }
+    // Grok Build resends the same completion while it has not received the run
+    // stream yet. A batch that was already accepted is a duplicate: finish the
+    // resend's own stream normally instead of swallowing it without a reply,
+    // which left its RunSSE waiting forever.
+    if let (Some(action), Some(conversation_id)) = (
+        decoded.background_completion_action(),
+        conversation_id.as_deref().filter(|id| !id.is_empty()),
+    ) {
+        let tool_call_ids = crate::cursor::compile::finished_tool_call_ids(action);
+        let mut all_accepted = true;
+        let mut any = false;
+        for tool_call_id in tool_call_ids {
+            any = true;
+            if !registry
+                .background_completion_accepted(conversation_id, tool_call_id)
+                .await
+            {
+                all_accepted = false;
+                break;
+            }
+        }
+        if any && all_accepted {
+            if registry.local(&decoded.request_id).await.is_some() {
+                // The resend shares the original transport; closing it here
+                // would truncate the request that is still running.
+                trace.request(
+                    "bidi_request",
+                    body,
+                    trace_outcome(trace_metadata, true, "duplicate_completion", None),
+                );
+                return Ok(accepted_response());
+            }
+            let handle = registry
+                .get_or_create_for_append(&decoded.request_id, decoded.model_id().is_some())
+                .await?;
+            handle.command(TransportCommand::FinishDuplicate).await?;
+            tracing::info!(
+                request_id = %decoded.request_id,
+                conversation_id,
+                "duplicate background completion finished on its own stream"
+            );
+            trace.request(
+                "bidi_request",
+                body,
+                trace_outcome(trace_metadata, true, "duplicate_completion", None),
+            );
+            return Ok(accepted_response());
+        }
+    }
     match bidi::append(&registry, decoded, parent).await {
         Ok(_) => trace.request(
             "bidi_request",
@@ -344,6 +491,17 @@ async fn bidi_handler(
     Ok(response)
 }
 
+/// The empty protobuf acknowledgement BidiAppend returns on success.
+fn accepted_response() -> Response<Body> {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/proto"),
+    );
+    response
+}
+
 fn trace_outcome(
     mut metadata: serde_json::Value,
     accepted: bool,
@@ -368,9 +526,16 @@ async fn buffered(request: Request<Body>) -> Result<(axum::http::request::Parts,
     Ok((parts, body))
 }
 
-fn parent_headers(headers: &HeaderMap) -> Result<Option<TransportParent>> {
-    let request_id = header_text(headers, "x-parent-request-id")?;
-    let tool_call_id = header_text(headers, "x-parent-agent-tool-call-id")?;
+fn parent_headers(
+    headers: &HeaderMap,
+    fallback_tool_call_id: Option<&str>,
+) -> Result<Option<TransportParent>> {
+    let request_id = header_text(headers, "x-parent-request-id")?.filter(|id| !id.is_empty());
+    // Grok Build only sends the parent request headers with a background
+    // completion; the tool call id is part of the completion body.
+    let tool_call_id = header_text(headers, "x-parent-agent-tool-call-id")?
+        .filter(|id| !id.is_empty())
+        .or(fallback_tool_call_id.filter(|id| !id.is_empty()));
     match (request_id, tool_call_id) {
         (None, None) => Ok(None),
         (Some(request_id), Some(tool_call_id)) => Ok(Some(TransportParent {
@@ -381,6 +546,28 @@ fn parent_headers(headers: &HeaderMap) -> Result<Option<TransportParent>> {
             "Cursor subagent request must include both parent headers".into(),
         )),
     }
+}
+
+/// The first tool call id carried by a background task completion. Grok Build
+/// sends the completion body with the parent request header; the tool call id
+/// may arrive only here, never as `x-parent-agent-tool-call-id`.
+fn background_completion_tool_call_id(decoded: &bidi::DecodedAppend) -> Option<&str> {
+    let agent::agent_client_message::Message::RunRequest(request) =
+        decoded.message.message.as_ref()?
+    else {
+        return None;
+    };
+    let agent::conversation_action::Action::BackgroundTaskCompletionAction(action) = request
+        .action
+        .as_ref()
+        .and_then(|action| action.action.as_ref())?
+    else {
+        return None;
+    };
+    action
+        .completions
+        .first()
+        .and_then(|completion| completion.tool_call_id.as_deref())
 }
 
 fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>> {

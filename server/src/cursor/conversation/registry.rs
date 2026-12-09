@@ -1,6 +1,10 @@
 //! Maps conversation IDs to active conversation runtimes.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use tokio::sync::{mpsc, Mutex, Notify};
 
@@ -14,6 +18,13 @@ use crate::{
 };
 
 use super::{CompiledMessages, MessageDelivery, PendingMessages, TransportCommand};
+
+/// How long an accepted completion keeps blocking identical resends.
+const BACKGROUND_COMPLETION_RETRY_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+fn background_completion_key(conversation_id: &str, tool_call_id: &str) -> String {
+    format!("{conversation_id}\u{0}{tool_call_id}")
+}
 
 #[derive(Clone)]
 pub struct ConversationRegistry {
@@ -33,6 +44,17 @@ pub(crate) struct ConversationDependencies {
 struct RegistryInner {
     current: Mutex<HashMap<ConversationId, ActiveRun>>,
     pending: Mutex<HashMap<ConversationId, PendingMessages>>,
+    /// Parent Cursor request id -> subagent ids that are still running in the
+    /// background. A parent transport keeps its continuation window open while
+    /// this set is non-empty so the bridge can wake it when a subagent ends.
+    background_subagents: Mutex<HashMap<String, HashSet<String>>>,
+    /// Live conversations by Cursor request id. A finished subagent uses the
+    /// parent request id from its headers to find the transport to wake.
+    transports: Mutex<HashMap<String, TransportHandle>>,
+    /// Background completions already queued for a conversation, keyed by
+    /// conversation and tool call id. Recorded only after the notification was
+    /// accepted, so a rejected batch never blocks the corrected retry.
+    background_completions: Mutex<HashMap<String, Instant>>,
     changed: Notify,
     pub dependencies: ConversationDependencies,
 }
@@ -55,6 +77,9 @@ impl ConversationRegistry {
             inner: Arc::new(RegistryInner {
                 current: Mutex::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
+                background_subagents: Mutex::new(HashMap::new()),
+                transports: Mutex::new(HashMap::new()),
+                background_completions: Mutex::new(HashMap::new()),
                 changed: Notify::new(),
                 dependencies: ConversationDependencies {
                     store,
@@ -69,6 +94,74 @@ impl ConversationRegistry {
 
     pub(crate) fn dependencies(&self) -> &ConversationDependencies {
         &self.inner.dependencies
+    }
+
+    /// Records a subagent that the client is running in the background for the
+    /// given parent request. The parent transport then keeps waiting for the
+    /// completion instead of closing its stream after the idle timeout.
+    pub(crate) async fn mark_background_subagent(&self, parent_request_id: &str, agent_id: &str) {
+        self.inner
+            .background_subagents
+            .lock()
+            .await
+            .entry(parent_request_id.to_owned())
+            .or_default()
+            .insert(agent_id.to_owned());
+    }
+
+    pub(crate) async fn clear_background_subagent(&self, parent_request_id: &str, agent_id: &str) {
+        let mut all = self.inner.background_subagents.lock().await;
+        if let Some(agents) = all.get_mut(parent_request_id) {
+            agents.remove(agent_id);
+            if agents.is_empty() {
+                all.remove(parent_request_id);
+            }
+        }
+    }
+
+    /// Kept for the server-push wake-up path: registering background
+    /// subagents still feeds `is_background_subagent`, but the parent turn no
+    /// longer stays open waiting for a pushed completion.
+    #[allow(dead_code)]
+    pub(crate) async fn has_background_subagents(&self, parent_request_id: &str) -> bool {
+        self.inner
+            .background_subagents
+            .lock()
+            .await
+            .get(parent_request_id)
+            .is_some_and(|agents| !agents.is_empty())
+    }
+
+    /// Only subagents that were actually parked in the background may wake the
+    /// parent. Synchronous subagents (forced or client-chosen) never register,
+    /// so their completion must not produce a second parent turn.
+    pub(crate) async fn is_background_subagent(
+        &self,
+        parent_request_id: &str,
+        agent_id: &str,
+    ) -> bool {
+        self.inner
+            .background_subagents
+            .lock()
+            .await
+            .get(parent_request_id)
+            .is_some_and(|agents| agents.contains(agent_id))
+    }
+
+    pub(crate) async fn register_transport(&self, handle: TransportHandle) {
+        self.inner
+            .transports
+            .lock()
+            .await
+            .insert(handle.request_id().to_owned(), handle);
+    }
+
+    pub(crate) async fn unregister_transport(&self, request_id: &str) {
+        self.inner.transports.lock().await.remove(request_id);
+    }
+
+    pub(crate) async fn transport(&self, request_id: &str) -> Option<TransportHandle> {
+        self.inner.transports.lock().await.get(request_id).cloned()
     }
 
     pub(crate) fn bind_transport(
@@ -155,6 +248,30 @@ impl ConversationRegistry {
                 .push(pending);
         }
         result
+    }
+
+    /// Whether the same completion was already queued for this conversation
+    /// within the retry window.
+    pub async fn background_completion_accepted(
+        &self,
+        conversation_id: &str,
+        tool_call_id: &str,
+    ) -> bool {
+        let now = Instant::now();
+        let mut completions = self.inner.background_completions.lock().await;
+        completions
+            .retain(|_, accepted| now.duration_since(*accepted) < BACKGROUND_COMPLETION_RETRY_WINDOW);
+        completions.contains_key(&background_completion_key(conversation_id, tool_call_id))
+    }
+
+    /// Records an accepted completion after it was queued into the
+    /// conversation. Only from this point on may a resend be deduplicated.
+    pub async fn mark_background_completion(&self, conversation_id: &str, tool_call_id: &str) {
+        let mut completions = self.inner.background_completions.lock().await;
+        completions.insert(
+            background_completion_key(conversation_id, tool_call_id),
+            Instant::now(),
+        );
     }
 
     pub(crate) async fn release(&self, conversation_id: &ConversationId, run_id: &RunId) {

@@ -108,12 +108,7 @@ impl CheckpointBuilder {
                 .ok_or_else(|| Error::Protocol("plan state has no textual plan".into()))?;
             let mut encoded = Vec::new();
             pb::ConversationPlan { plan: text.into() }.encode(&mut encoded)?;
-            let id = BlobId::digest(&encoded);
-            if self.base.plan.as_deref() == Some(id.as_bytes()) {
-                Some(id)
-            } else {
-                Some(self.sync.persist(&encoded, &[]).await?)
-            }
+            Some(self.sync.persist(&encoded, &[]).await?)
         } else {
             None
         };

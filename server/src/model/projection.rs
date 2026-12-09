@@ -29,6 +29,48 @@ pub struct ProjectedMessage {
     pub content: ProjectedContent,
 }
 
+/// Keeps only the newest request-context message and optionally swaps its
+/// text for the compact rendering used by this run. Stored messages stay
+/// untouched; this only shapes the model-facing projection and the compaction
+/// budget, so old catalogues never re-enter the model.
+pub fn project_request_context_once(
+    messages: &[CanonicalMessage],
+    override_text: Option<&str>,
+) -> Vec<CanonicalMessage> {
+    let Some(newest) = messages
+        .iter()
+        .rposition(|message| message.message_id.starts_with("request-context:"))
+    else {
+        return messages.to_vec();
+    };
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(index, message)| {
+            !message.message_id.starts_with("request-context:") || *index == newest
+        })
+        .map(|(index, message)| {
+            if index == newest {
+                if let Some(text) = override_text.filter(|text| !text.is_empty()) {
+                    if let MessageContent::Parts { parts } = &message.content {
+                        if matches!(parts.as_slice(), [ContentPart::Text { .. }]) {
+                            return CanonicalMessage {
+                                content: MessageContent::Parts {
+                                    parts: vec![ContentPart::Text {
+                                        text: text.to_string(),
+                                    }],
+                                },
+                                ..message.clone()
+                            };
+                        }
+                    }
+                }
+            }
+            message.clone()
+        })
+        .collect()
+}
+
 pub fn project_messages(messages: &[CanonicalMessage]) -> Result<Vec<ProjectedMessage>> {
     let mut projected = Vec::new();
     let mut index = 0;
@@ -215,5 +257,52 @@ mod tests {
             panic!("expected assistant projection");
         };
         assert_eq!(calls[0].name, "multi_tool_use_parallel");
+    }
+
+    fn request_context(id: &str, text: &str) -> CanonicalMessage {
+        CanonicalMessage::text(id, Role::User, Origin::Prompt, text)
+    }
+
+    #[test]
+    fn request_context_projection_keeps_only_the_newest_copy() {
+        let messages = [
+            request_context("request-context:a", "old full catalogue"),
+            CanonicalMessage::text("user-1", Role::User, Origin::Prompt, "hello"),
+            request_context("request-context:b", "new full catalogue"),
+        ];
+
+        let projected = project_request_context_once(&messages, Some("compact catalogue"));
+        let contexts = projected
+            .iter()
+            .filter(|message| message.message_id.starts_with("request-context:"))
+            .collect::<Vec<_>>();
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].message_id, "request-context:b");
+        let MessageContent::Parts { parts } = &contexts[0].content else {
+            panic!("expected textual request context");
+        };
+        assert_eq!(
+            parts,
+            &vec![ContentPart::Text {
+                text: "compact catalogue".into()
+            }]
+        );
+        // The stored messages were not modified.
+        assert!(matches!(
+            &messages[2].content,
+            MessageContent::Parts { parts } if parts == &vec![ContentPart::Text { text: "new full catalogue".into() }]
+        ));
+    }
+
+    #[test]
+    fn request_context_projection_without_context_is_a_copy() {
+        let messages = [CanonicalMessage::text(
+            "user-1",
+            Role::User,
+            Origin::Prompt,
+            "hello",
+        )];
+        let projected = project_request_context_once(&messages, Some("ignored"));
+        assert_eq!(projected, messages);
     }
 }

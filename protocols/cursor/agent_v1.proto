@@ -1629,7 +1629,9 @@ message ConversationStateStructure {
   repeated string pending_tool_calls = 4;
   ConversationTokenDetails token_details = 5;
   optional bytes summary = 6;
-  optional bytes plan = 7;
+  // Cursor 3.27 sends tag 7 with a non-length-delimited wire type, so the old
+  // `optional bytes plan = 7` made every AgentRunRequest fail to decode.
+  // Drop the field: unknown tags are skipped instead of aborting the parse.
   repeated string previous_workspace_uris = 9;
   optional AgentMode mode = 10;
   optional bytes summary_archive = 11;

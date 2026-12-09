@@ -1,5 +1,11 @@
 //! Loads and validates process-level server configuration.
-use std::{env, fs, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    env, fs,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::OnceLock,
+    time::Duration,
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -13,10 +19,33 @@ const V0049_CONFIG_FILE_NAME: &str = "config.yaml";
 const DEFAULT_PROVIDER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const DEFAULT_PROVIDER_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+/// Set from `CURSOR_BRIDGE_SUBAGENT_MODE`. In sync mode every Task call is
+/// forced to `run_in_background = false`, so the client runs the subagent
+/// inline and the parent turn waits for its result. Async mode leaves the
+/// model's intent untouched and the bridge wakes the parent on completion.
+static SUBAGENT_SYNC: OnceLock<bool> = OnceLock::new();
+
+pub fn set_subagent_sync(sync: bool) {
+    let _ = SUBAGENT_SYNC.set(sync);
+}
+
+pub fn subagent_sync() -> bool {
+    *SUBAGENT_SYNC.get().unwrap_or(&false)
+}
+
 pub fn managed_data_dir() -> Result<PathBuf> {
-    let home_dir = dirs::home_dir()
-        .ok_or_else(|| Error::Config("cannot resolve user home directory".into()))?;
-    let data_dir = home_dir.join(DATA_DIR_NAME);
+    let data_dir = match env::var_os("CURSOR_BYOK_DATA_DIR") {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err(Error::Config("CURSOR_BYOK_DATA_DIR must be absolute".into()));
+            }
+            path
+        }
+        None => dirs::home_dir()
+            .ok_or_else(|| Error::Config("cannot resolve user home directory".into()))?
+            .join(DATA_DIR_NAME),
+    };
     fs::create_dir_all(&data_dir)?;
     #[cfg(unix)]
     fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))?;

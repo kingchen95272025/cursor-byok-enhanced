@@ -57,4 +57,9 @@ pub struct PreparedRun {
     pub initial_messages: Vec<CanonicalMessage>,
     pub action: RunAction,
     pub base_checkpoint_id: CheckpointId,
+    /// Compact MCP catalogue text that replaces the newest request-context
+    /// message while projecting model input. Persisted messages are not
+    /// rewritten; this only keeps old catalogues out of the budget.
+    #[serde(default)]
+    pub request_context_override: Option<String>,
 }

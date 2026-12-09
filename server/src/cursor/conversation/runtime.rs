@@ -67,6 +67,7 @@ impl ConversationRuntime {
     ) {
         tokio::spawn(async move {
             let _actor_guard = TransportActorGuard(handle.clone());
+            registry.register_transport(handle.clone()).await;
             let dependencies = registry.dependencies().clone();
             let blob_sync = BlobSynchronizer::new(
                 handle.request_id().into(),
@@ -82,6 +83,13 @@ impl ConversationRuntime {
             let mut pending_finish = None::<(u64, TransportFinish)>;
             let mut draining = false;
             let mut waiting_for_action = false;
+            let mut action_timeout = CONTINUATION_IDLE_TIMEOUT;
+            // Completions that arrived while a wake-up generation was already
+            // loading or running are merged into the next wake-up instead of
+            // starting a competing generation (which fails while the Cursor
+            // request context is still being loaded).
+            let mut wake_pending: Vec<pb::BackgroundTaskCompletion> = Vec::new();
+            let mut wake_in_progress = false;
             loop {
                 let command = if draining {
                     if !handle.admissions_drained() {
@@ -116,7 +124,7 @@ impl ConversationRuntime {
                                 break;
                             }
                         },
-                        _ = tokio::time::sleep(CONTINUATION_IDLE_TIMEOUT) => {
+                        _ = tokio::time::sleep(action_timeout) => {
                             let Some(generation) = current.as_ref() else {
                                 super::finish_success(&handle);
                                 break;
@@ -145,6 +153,61 @@ impl ConversationRuntime {
                     }
                 };
                 match command {
+                    TransportCommand::FinishDuplicate => {
+                        // This transport carried nothing but a duplicate
+                        // completion; finish its stream normally.
+                        super::finish_success(&handle);
+                        break;
+                    }
+                    TransportCommand::WakeBackgroundCompletion { action } => {
+                        wake_pending.extend(action.completions);
+                        if wake_in_progress {
+                            // The current wake-up generation is still loading or
+                            // running; its RunFinished handler drains the queue.
+                            continue;
+                        }
+                        let Some(generation) = current.as_ref() else {
+                            wake_pending.clear();
+                            continue;
+                        };
+                        let mut request = generation.request.clone();
+                        request.action = Some(pb::ConversationAction {
+                            action: Some(
+                                pb::conversation_action::Action::BackgroundTaskCompletionAction(
+                                    pb::BackgroundTaskCompletionAction {
+                                        completions: std::mem::take(&mut wake_pending),
+                                        ..Default::default()
+                                    },
+                                ),
+                            ),
+                            ..Default::default()
+                        });
+                        request.conversation_state = None;
+                        request.pre_fetched_blobs.clear();
+                        waiting_for_action = false;
+                        if draining {
+                            handle.reopen();
+                            draining = false;
+                            pending_finish = None;
+                        }
+                        wake_in_progress = true;
+                        tracing::info!(
+                            request_id = handle.request_id(),
+                            "waking parent for background completion"
+                        );
+                        start_generation(
+                            &registry,
+                            &handle,
+                            &dependencies,
+                            &blob_sync,
+                            &context_sync,
+                            &tool_runtime_factory,
+                            &mut current,
+                            &mut next_generation,
+                            request,
+                        )
+                        .await;
+                    }
                     TransportCommand::Disconnect => {
                         handle.mark_disconnected();
                         if let Some(generation) = current.as_ref() {
@@ -179,17 +242,63 @@ impl ConversationRuntime {
                             continue;
                         }
                         match finish {
-                            RunFinish::TurnCompleted => {
+                            RunFinish::TurnCompleted { .. } => {
                                 pending_finish = None;
                                 draining = false;
                                 waiting_for_action = true;
+                                wake_in_progress = false;
+                                // A finished turn always releases the transport after the
+                                // short idle window. The client dispatches background
+                                // completions on its own transport, so keeping this one
+                                // open for minutes would leave the composer running.
+                                action_timeout = CONTINUATION_IDLE_TIMEOUT;
                             }
                             RunFinish::Transport(finish) => {
                                 waiting_for_action = false;
                                 handle.begin_close();
                                 pending_finish = Some((generation, finish));
                                 draining = true;
+                                wake_in_progress = false;
+                                wake_pending.clear();
                             }
+                        }
+                        if waiting_for_action && !wake_pending.is_empty() && !draining {
+                            let Some(queued) = current.as_ref() else {
+                                wake_pending.clear();
+                                continue;
+                            };
+                            let mut request = queued.request.clone();
+                            request.action = Some(pb::ConversationAction {
+                                action: Some(
+                                    pb::conversation_action::Action::BackgroundTaskCompletionAction(
+                                        pb::BackgroundTaskCompletionAction {
+                                            completions: std::mem::take(&mut wake_pending),
+                                            ..Default::default()
+                                        },
+                                    ),
+                                ),
+                                ..Default::default()
+                            });
+                            request.conversation_state = None;
+                            request.pre_fetched_blobs.clear();
+                            waiting_for_action = false;
+                            wake_in_progress = true;
+                            tracing::info!(
+                                request_id = handle.request_id(),
+                                "waking parent for queued background completions"
+                            );
+                            start_generation(
+                                &registry,
+                                &handle,
+                                &dependencies,
+                                &blob_sync,
+                                &context_sync,
+                                &tool_runtime_factory,
+                                &mut current,
+                                &mut next_generation,
+                                request,
+                            )
+                            .await;
                         }
                     }
                     TransportCommand::Append { seqno, message } => {
@@ -435,6 +544,57 @@ impl ConversationRuntime {
                                             )
                                             .await;
                                         }
+                                        Some(
+                                            pb::conversation_action::Action::BackgroundTaskCompletionAction(
+                                                action,
+                                            ),
+                                        ) => {
+                                            tracing::info!(
+                                                request_id = handle.request_id(),
+                                                completions = action.completions.len(),
+                                                "background completion on active stream"
+                                            );
+                                            // A completion arriving on an active stream must resume the
+                                            // parent conversation. While a Run is still producing, inject
+                                            // the notification and let it interrupt the round; otherwise
+                                            // replay the previous request with the completion as its action
+                                            // so a fresh generation consumes it. Silently dropping this
+                                            // action leaves the parent waiting behind a finished subagent.
+                                            let delivered_to_active_run =
+                                                current.as_ref().is_some_and(|generation| {
+                                                    generation.run.lock().as_ref().is_some_and(
+                                                        |run| run.phase() == RunPhase::Running,
+                                                    ) && generation
+                                                        .runtime_actions
+                                                        .send(compile::RuntimeAction::BackgroundCompletion(
+                                                            action.clone(),
+                                                        ))
+                                                        .is_ok()
+                                                });
+                                            if delivered_to_active_run {
+                                                continue;
+                                            }
+                                            let Some(previous) = current.as_ref() else {
+                                                continue;
+                                            };
+                                            let mut request = previous.request.clone();
+                                            request.action = Some(conversation_action);
+                                            request.conversation_state = None;
+                                            request.pre_fetched_blobs.clear();
+                                            waiting_for_action = false;
+                                            start_generation(
+                                                &registry,
+                                                &handle,
+                                                &dependencies,
+                                                &blob_sync,
+                                                &context_sync,
+                                                &tool_runtime_factory,
+                                                &mut current,
+                                                &mut next_generation,
+                                                request,
+                                            )
+                                            .await;
+                                        }
                                         Some(pb::conversation_action::Action::CancelAction(_)) => {
                                             if let Some(generation) = current.as_ref() {
                                                 if let Some(run) = generation.run.lock().clone() {
@@ -506,6 +666,7 @@ impl ConversationRuntime {
                     }
                 }
             }
+            registry.unregister_transport(handle.request_id()).await;
         });
     }
 }
@@ -631,6 +792,46 @@ fn spawn_run_request(
             handle.parent().map(|parent| parent.tool_call_id.clone()),
             request.conversation_state.clone(),
         );
+        let mut completion_tool_call_ids = Vec::new();
+        if let Some(pb::conversation_action::Action::BackgroundTaskCompletionAction(action)) =
+            request.action.as_ref().and_then(|action| action.action.as_ref())
+        {
+            let tool_call_ids = compile::finished_tool_call_ids(action);
+            // A completion that was already accepted must not prepare another
+            // generation. The handler checks this before dispatching, but the
+            // same guard here covers wake-ups and any other transport entry.
+            if let Some(conversation_id) = request
+                .conversation_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+            {
+                let mut all_accepted = !tool_call_ids.is_empty();
+                for tool_call_id in &tool_call_ids {
+                    if !registry
+                        .background_completion_accepted(conversation_id, tool_call_id)
+                        .await
+                    {
+                        all_accepted = false;
+                        break;
+                    }
+                }
+                if all_accepted {
+                    tracing::info!(
+                        request_id = handle.request_id(),
+                        "duplicate background completion run finished"
+                    );
+                    super::finish_success(&handle);
+                    return;
+                }
+            }
+            tracing::info!(
+                request_id = handle.request_id(),
+                completions = action.completions.len(),
+                "background completion run request"
+            );
+            checkpoint.record_subagent_completions(action);
+            completion_tool_call_ids.extend(tool_call_ids.into_iter().map(str::to_string));
+        }
         let prepared = tokio::select! {
             biased;
             _ = generation.superseded.cancelled() => return,
@@ -681,7 +882,7 @@ fn spawn_run_request(
                 .first()
                 .and_then(|message| message.runtime_event_id.clone())
                 .unwrap_or_else(|| format!("background:{}", prepared.run_id));
-            match registry
+            let delivery = registry
                 .deliver(
                     &prepared.conversation_id,
                     CompiledMessages {
@@ -691,8 +892,21 @@ fn spawn_run_request(
                         delivery: MessageDelivery::InsertMessages,
                     },
                 )
-                .await
-            {
+                .await;
+            // The notification is queued now (or left in `pending` for the
+            // next generation). Only from this point on may a resend be
+            // deduplicated; StaleTarget is the one result that never queues.
+            if !matches!(delivery, CommandResult::StaleTarget) {
+                for tool_call_id in &completion_tool_call_ids {
+                    registry
+                        .mark_background_completion(
+                            prepared.conversation_id.as_str(),
+                            tool_call_id,
+                        )
+                        .await;
+                }
+            }
+            match delivery {
                 CommandResult::Applied | CommandResult::Duplicate => {
                     if !generation.superseded.is_cancelled() {
                         let _ = handle
@@ -804,6 +1018,80 @@ fn spawn_run_request(
             }
         };
         let _ = core_run.await;
+        if let Some(parent) = handle.parent() {
+            let parent_request_id = parent.request_id.clone();
+            let parent_tool_call_id = parent.tool_call_id.clone();
+            let (status, detail) = match &finish {
+                RunFinish::TurnCompleted { final_text } => {
+                    (pb::BackgroundTaskStatus::Success, final_text.clone())
+                }
+                RunFinish::Transport(TransportFinish::Success) => {
+                    (pb::BackgroundTaskStatus::Success, String::new())
+                }
+                RunFinish::Transport(TransportFinish::Failed(_)) => {
+                    (pb::BackgroundTaskStatus::Error, String::new())
+                }
+                RunFinish::Transport(TransportFinish::Cancelled) => {
+                    (pb::BackgroundTaskStatus::Aborted, String::new())
+                }
+            };
+            let agent_id = handle.conversation_id().unwrap_or_default().to_owned();
+            // Synchronous subagents never register as background work; waking
+            // the parent for them would run the answer twice.
+            if registry
+                .is_background_subagent(&parent_request_id, &agent_id)
+                .await
+            {
+            let action = pb::BackgroundTaskCompletionAction {
+                completions: vec![pb::BackgroundTaskCompletion {
+                    task_id: parent_tool_call_id.clone(),
+                    kind: pb::BackgroundTaskKind::Subagent as i32,
+                    status: status as i32,
+                    title: "Subagent task".into(),
+                    detail: (!detail.is_empty()).then_some(detail),
+                    reason: pb::BackgroundTaskCompletionReason::TaskFinished as i32,
+                    subagent_id: (!agent_id.is_empty()).then_some(agent_id.clone()),
+                    tool_call_id: Some(parent_tool_call_id),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            registry
+                .clear_background_subagent(&parent_request_id, &agent_id)
+                .await;
+            match registry.transport(&parent_request_id).await {
+                Some(parent_handle) => {
+                    match parent_handle
+                        .command(TransportCommand::WakeBackgroundCompletion {
+                            action: Box::new(action),
+                        })
+                        .await
+                    {
+                        Ok(()) => tracing::info!(
+                            parent_request_id = %parent_request_id,
+                            subagent_id = %agent_id,
+                            "background completion delivered to parent"
+                        ),
+                        Err(error) => tracing::warn!(
+                            parent_request_id = %parent_request_id,
+                            %error,
+                            "parent transport rejected background completion"
+                        ),
+                    }
+                }
+                None => tracing::info!(
+                    parent_request_id = %parent_request_id,
+                    "parent transport already closed; background completion skipped"
+                ),
+            }
+            } else {
+                tracing::info!(
+                    parent_request_id = %parent_request_id,
+                    subagent_id = %agent_id,
+                    "subagent was not backgrounded; parent wake skipped"
+                );
+            }
+        }
         registry.release(&conversation_id, &run_id).await;
         if generation
             .run

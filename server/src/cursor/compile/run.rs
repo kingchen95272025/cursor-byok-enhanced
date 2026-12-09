@@ -43,6 +43,9 @@ pub struct CursorRunContext {
     pub checkpoint_prompt: PromptSpec,
     pub compacting: bool,
     pub background_completion: bool,
+    /// Kept so a completion notification arriving on an active stream can be
+    /// compiled into the same context the initial Run used.
+    pub request_context: pb::RequestContext,
 }
 
 pub(crate) struct PrepareDependencies<'a> {
@@ -124,6 +127,13 @@ pub(crate) async fn prepare(
         context::merge_local_rules(&mut request_context, rules_dir);
     }
     let request_context = request_context;
+    let mcp_mode =
+        context::mcp_catalog_mode(request.subagent_type_name.is_some(), &request_context);
+    // Compact rendering is a projection detail: the persisted request-context
+    // message is never rewritten, only the model-facing copy is replaced.
+    let request_context_override = (mcp_mode == context::McpCatalogMode::Compact)
+        .then(|| break_messages::compile_request_context_text(&request_context, mcp_mode))
+        .transpose()?;
     let ActionProjection {
         mode: mode_number,
         mut turn_user,
@@ -133,7 +143,9 @@ pub(crate) async fn prepare(
         starts_turn,
         compacting,
         background_completion,
-    } = action(request)?;
+    } = action(request, |tool_call_id| {
+        checkpoint.subagent_id_for_tool_call(tool_call_id)
+    })?;
     let checkpoint_mode = if request.subagent_type_name.is_some() {
         Mode::Subagent
     } else {
@@ -191,6 +203,7 @@ pub(crate) async fn prepare(
             "identity",
             &request_context,
             base_messages.as_deref().unwrap_or_default(),
+            mcp_mode,
         )?
     } else {
         None
@@ -235,6 +248,7 @@ pub(crate) async fn prepare(
                     event_id,
                     &request_context,
                     base_messages.as_deref().unwrap_or_default(),
+                    mcp_mode,
                 )?,
             }
         }
@@ -339,6 +353,7 @@ pub(crate) async fn prepare(
             initial_messages,
             action,
             base_checkpoint_id,
+            request_context_override,
         },
         CursorRunContext {
             request_id: request_id.into(),
@@ -352,6 +367,7 @@ pub(crate) async fn prepare(
             checkpoint_prompt,
             compacting,
             background_completion,
+            request_context,
         },
     ))
 }
@@ -399,7 +415,10 @@ fn execution_run_id(request_id: &str) -> RunId {
     RunId::new(format!("{request_id}:{}", &execution_id[..8]))
 }
 
-fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
+fn action(
+    request: &pb::AgentRunRequest,
+    resolve_subagent_id: impl Fn(&str) -> Option<String>,
+) -> Result<ActionProjection> {
     let conversation_mode = request
         .conversation_state
         .as_ref()
@@ -423,18 +442,22 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
     };
     match action {
         pb::conversation_action::Action::UserMessageAction(action) => {
-            let user = action.user_message.as_ref().ok_or_else(|| {
+            let mut user = action.user_message.as_ref().ok_or_else(|| {
                 Error::Protocol("Cursor user message action has no UserMessage".into())
-            })?;
+            })?.clone();
             let mode = if user.mode == pb::AgentMode::Unspecified as i32 {
                 conversation_mode.unwrap_or(user.mode)
             } else {
                 user.mode
             };
             if user.message_id.is_empty() {
-                return Err(Error::Protocol(
-                    "Cursor user message action has no message_id".into(),
-                ));
+                // Agent-host runs do not assign message ids. Derive one from the
+                // text so a retried append stays idempotent instead of creating
+                // a duplicate turn.
+                user.message_id = format!(
+                    "local:{}",
+                    BlobId::digest(user.text.as_bytes()).to_base64()
+                );
             }
             if user.text.trim() == "/summarize" {
                 return Ok(ActionProjection {
@@ -474,7 +497,7 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
             })
         }
         pb::conversation_action::Action::BackgroundTaskCompletionAction(action) => {
-            let projection = insert_messages::project(action, mode)?;
+            let projection = insert_messages::project(action, mode, resolve_subagent_id)?;
             let event_id = projection.turn_user.message_id.clone();
             Ok(ActionProjection {
                 mode,

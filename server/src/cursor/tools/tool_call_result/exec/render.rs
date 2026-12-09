@@ -190,13 +190,30 @@ pub(super) fn task(
     use pb::{subagent_result::Result as Input, task_result::Result as Output};
     let result = match result.result.as_ref() {
         Some(Input::Success(value)) => {
-            let is_background = value.background_reason
-                != pb::SubagentBackgroundReason::Unspecified as i32
-                || call
+            // Keep both asynchronous signals: the model's explicit
+            // `run_in_background` intent and the client-confirmed
+            // `background_reason`. A subagent is synchronous only when it ran
+            // inline and neither side asked for the background.
+            let is_background = !crate::config::subagent_sync()
+                && (value.background_reason
+                    != pb::SubagentBackgroundReason::Unspecified as i32
+                    || call
+                        .arguments
+                        .get("run_in_background")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true));
+            tracing::info!(
+                tool_call_id = %call.call_id,
+                agent_id = %value.agent_id,
+                background_reason = value.background_reason,
+                model_background = call
                     .arguments
                     .get("run_in_background")
                     .and_then(serde_json::Value::as_bool)
-                    == Some(true);
+                    .unwrap_or(false),
+                is_background,
+                "subagent result"
+            );
             Output::Success(pb::TaskSuccess {
                 agent_id: Some(value.agent_id.clone()),
                 is_background,
@@ -252,4 +269,74 @@ pub(super) fn glob(result: &pb::GrepResult) -> Result<pb::GlobToolResult> {
 
 fn missing(name: &str) -> Error {
     Error::Protocol(format!("{name} returned no result"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn subagent(reason: pb::SubagentBackgroundReason) -> pb::SubagentResult {
+        pb::SubagentResult {
+            result: Some(pb::subagent_result::Result::Success(pb::SubagentSuccess {
+                agent_id: "agent-1".into(),
+                background_reason: reason as i32,
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn task_call(arguments: serde_json::Value) -> crate::model::ToolCall {
+        crate::model::ToolCall {
+            index: 0,
+            call_id: "call-1".into(),
+            model_call_id: "model-1".into(),
+            name: "Task".into(),
+            arguments_text: arguments.to_string(),
+            arguments,
+            argument_error: None,
+        }
+    }
+
+    fn success(result: pb::TaskResult) -> pb::TaskSuccess {
+        let Some(pb::task_result::Result::Success(success)) = result.result else {
+            panic!("expected task success")
+        };
+        success
+    }
+
+    #[test]
+    fn inline_subagent_without_background_intent_stays_synchronous() {
+        let call = task_call(serde_json::json!({"run_in_background": false}));
+        let task = task(
+            &subagent(pb::SubagentBackgroundReason::Unspecified),
+            &call,
+            0,
+        )
+        .unwrap();
+        assert!(!success(task).is_background);
+    }
+
+    #[test]
+    fn model_background_intent_is_preserved() {
+        let call = task_call(serde_json::json!({"run_in_background": true}));
+        let task = task(
+            &subagent(pb::SubagentBackgroundReason::Unspecified),
+            &call,
+            0,
+        )
+        .unwrap();
+        assert!(success(task).is_background);
+    }
+
+    #[test]
+    fn client_background_reason_marks_the_subagent_backgrounded() {
+        let call = task_call(serde_json::json!({}));
+        let task = task(
+            &subagent(pb::SubagentBackgroundReason::AgentRequest),
+            &call,
+            0,
+        )
+        .unwrap();
+        assert!(success(task).is_background);
+    }
 }

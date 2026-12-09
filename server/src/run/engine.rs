@@ -186,7 +186,10 @@ impl RunEngine {
                 return (RunOutcome::Cancelled, usage);
             }
             let messages = match self.store.load_checkpoint_messages(checkpoint).await {
-                Ok(messages) => messages,
+                Ok(messages) => crate::model::project_request_context_once(
+                    &messages,
+                    prepared.request_context_override.as_deref(),
+                ),
                 Err(error) => return (RunOutcome::Failed(error.into()), usage),
             };
             let history = match crate::model::project_messages(&messages) {
@@ -417,7 +420,10 @@ impl RunEngine {
                             };
                             let messages =
                                 match self.store.load_checkpoint_messages(checkpoint).await {
-                                    Ok(messages) => messages,
+                                    Ok(messages) => crate::model::project_request_context_once(
+                                        &messages,
+                                        prepared.request_context_override.as_deref(),
+                                    ),
                                     Err(error) => return (RunOutcome::Failed(error.into()), usage),
                                 };
                             match self
@@ -907,7 +913,13 @@ impl RunEngine {
         let mut replacement = retained_request_context.into_iter().collect::<Vec<_>>();
         replacement.push(summary_message);
         replacement.extend(prepared.initial_messages.iter().cloned());
-        let projected_replacement = crate::model::project_messages(&replacement)
+        // Persisted replacement keeps the original request-context; only the
+        // projection used for the budget check gets the compact catalogue.
+        let projected_replacement = crate::model::project_request_context_once(
+            &replacement,
+            prepared.request_context_override.as_deref(),
+        );
+        let projected_replacement = crate::model::project_messages(&projected_replacement)
             .map_err(|error| RunOutcome::Failed(error.into()))?;
         super::compaction::validate_compacted(prepared, &projected_replacement)
             .map_err(|message| RunOutcome::Failed(RunFailure::Protocol(message)))?;

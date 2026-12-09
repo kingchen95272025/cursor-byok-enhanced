@@ -194,7 +194,48 @@ pub fn request_context(request: &pb::AgentRunRequest) -> Option<&pb::RequestCont
         })
 }
 
-pub fn compile_context(context: &pb::RequestContext, today: &str) -> String {
+/// How the MCP meta-tool catalogue is rendered into request context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpCatalogMode {
+    /// Full tool descriptions and input schemas. The default for root runs.
+    Full,
+    /// Server identifier, tool name, and a one-line purpose only. A subagent
+    /// with a large catalogue fetches parameters on demand through
+    /// `GetMcpTools`, which keeps the fixed request-context message small.
+    Compact,
+}
+
+/// Full-catalogue size above which a subagent switches to compact rendering.
+pub const MCP_CATALOG_COMPACT_TOKENS: u64 = 8_000;
+
+/// Maximum length of a tool's purpose line in compact mode.
+const MCP_COMPACT_DESCRIPTION_CHARS: usize = 120;
+
+/// Chooses the catalogue rendering for one request. Root runs and small
+/// catalogues keep the full render. The `enabled` flag is not required:
+/// clients that send the meta-tool catalogue do not all set it, and a
+/// subagent whose catalogue alone overflows the budget cannot recover any
+/// other way.
+pub fn mcp_catalog_mode(is_subagent: bool, context: &pb::RequestContext) -> McpCatalogMode {
+    if !is_subagent {
+        return McpCatalogMode::Full;
+    }
+    if mcp_catalog_tokens(context) <= MCP_CATALOG_COMPACT_TOKENS {
+        return McpCatalogMode::Full;
+    }
+    McpCatalogMode::Compact
+}
+
+/// Estimated tokens of the fully rendered MCP catalogue.
+pub fn mcp_catalog_tokens(context: &pb::RequestContext) -> u64 {
+    crate::model::estimate_text_tokens(&compile_mcp_section(context, McpCatalogMode::Full))
+}
+
+pub fn compile_context(
+    context: &pb::RequestContext,
+    today: &str,
+    mcp_mode: McpCatalogMode,
+) -> String {
     let mut sections = Vec::new();
     let mut transcripts = None;
     if let Some(env) = &context.env {
@@ -289,24 +330,48 @@ pub fn compile_context(context: &pb::RequestContext, today: &str) -> String {
         ));
     }
     {
-        let servers = context
-            .mcp_meta_tool_options
-            .as_ref()
-            .into_iter()
-            .flat_map(|options| &options.mcp_descriptors)
-            .filter_map(compile_mcp_descriptor)
-            .collect::<Vec<_>>();
-        if !servers.is_empty() {
-            sections.push(format!(
-                "<mcp_meta_tools>\nThe following MCP tools are available. Call a listed tool directly with CallMcpTool without calling GetMcpTools first. If a call returns an error, use it to correct the arguments or authentication and retry when appropriate.\n<mcp_meta_tool_servers>\n{}\n</mcp_meta_tool_servers>\n</mcp_meta_tools>",
-                servers.join("\n")
-            ));
+        let section = compile_mcp_section(context, mcp_mode);
+        if !section.is_empty() {
+            sections.push(section);
         }
     }
     sections.join("\n\n")
 }
 
-fn compile_mcp_descriptor(server: &pb::McpDescriptor) -> Option<String> {
+fn compile_mcp_section(context: &pb::RequestContext, mode: McpCatalogMode) -> String {
+    let servers = context
+        .mcp_meta_tool_options
+        .as_ref()
+        .into_iter()
+        .flat_map(|options| &options.mcp_descriptors)
+        .filter_map(|server| compile_mcp_descriptor(server, mode))
+        .collect::<Vec<_>>();
+    if servers.is_empty() {
+        return String::new();
+    }
+    let guidance = match mode {
+        McpCatalogMode::Full => "The following MCP tools are available. Call a listed tool directly with CallMcpTool without calling GetMcpTools first. If a call returns an error, use it to correct the arguments or authentication and retry when appropriate.",
+        McpCatalogMode::Compact => "The following MCP tools are available. Parameter schemas are omitted to keep the context small. Before calling a tool, call GetMcpTools with {\"server\": \"<server identifier>\", \"toolName\": \"<tool name>\"} to fetch its input schema, then call CallMcpTool with the arguments.",
+    };
+    format!(
+        "<mcp_meta_tools>\n{guidance}\n<mcp_meta_tool_servers>\n{}\n</mcp_meta_tool_servers>\n</mcp_meta_tools>",
+        servers.join("\n")
+    )
+}
+
+fn compact_description(description: &str) -> String {
+    let first_line = description.lines().next().unwrap_or_default().trim();
+    let mut compact = first_line
+        .chars()
+        .take(MCP_COMPACT_DESCRIPTION_CHARS)
+        .collect::<String>();
+    if first_line.chars().count() > MCP_COMPACT_DESCRIPTION_CHARS {
+        compact.push('…');
+    }
+    compact
+}
+
+fn compile_mcp_descriptor(server: &pb::McpDescriptor, mode: McpCatalogMode) -> Option<String> {
     if server.server_identifier.trim().is_empty() {
         return None;
     }
@@ -316,22 +381,31 @@ fn compile_mcp_descriptor(server: &pb::McpDescriptor) -> Option<String> {
         .filter(|tool| !tool.tool_name.trim().is_empty())
         .map(|tool| {
             let mut lines = vec![format!("<mcp_tool name=\"{}\">", xml(&tool.tool_name))];
-            if let Some(path) = tool
-                .definition_path
-                .as_deref()
-                .filter(|value| !value.trim().is_empty())
-            {
-                lines.push(format!("<definition_path>{}</definition_path>", xml(path)));
+            if mode == McpCatalogMode::Full {
+                if let Some(path) = tool
+                    .definition_path
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                {
+                    lines.push(format!("<definition_path>{}</definition_path>", xml(path)));
+                }
             }
             if let Some(description) = tool
                 .description
                 .as_deref()
                 .filter(|value| !value.trim().is_empty())
+                .map(|value| match mode {
+                    McpCatalogMode::Full => value.to_string(),
+                    McpCatalogMode::Compact => compact_description(value),
+                })
+                .filter(|value| !value.is_empty())
             {
-                lines.push(format!("<description>{}</description>", xml(description)));
+                lines.push(format!("<description>{}</description>", xml(&description)));
             }
-            if let Some(schema) = mcp_input_schema(tool) {
-                lines.push(format!("<input_schema>{}</input_schema>", xml(&schema)));
+            if mode == McpCatalogMode::Full {
+                if let Some(schema) = mcp_input_schema(tool) {
+                    lines.push(format!("<input_schema>{}</input_schema>", xml(&schema)));
+                }
             }
             lines.push("</mcp_tool>".into());
             lines.join("\n")
@@ -625,5 +699,79 @@ mod tests {
         let mut context = pb::RequestContext::default();
         merge_local_rules(&mut context, &directory.path().join("nested/rules"));
         assert!(context.non_file_rules.is_empty());
+    }
+
+    fn mcp_tool(name: &str) -> pb::McpToolDescriptor {
+        pb::McpToolDescriptor {
+            tool_name: name.into(),
+            description: Some("Useful tool description for the test".into()),
+            input_schema_json: Some(format!(
+                "{{\"type\":\"object\",\"properties\":{{\"value\":{{\"type\":\"string\",\"description\":\"{}\"}}}}}}",
+                "x".repeat(400)
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn catalog(tool_count: usize) -> pb::RequestContext {
+        pb::RequestContext {
+            mcp_meta_tool_options: Some(pb::McpMetaToolOptions {
+                enabled: true,
+                mcp_descriptors: vec![pb::McpDescriptor {
+                    server_name: "test-server".into(),
+                    server_identifier: "test-server".into(),
+                    tools: (0..tool_count)
+                        .map(|index| mcp_tool(&format!("tool_{index}")))
+                        .collect(),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn compact_mode_omits_schemas_and_points_to_get_mcp_tools() {
+        let context = catalog(100);
+        assert_eq!(mcp_catalog_mode(true, &context), McpCatalogMode::Compact);
+
+        let compact = compile_context(&context, "2026-12-04", McpCatalogMode::Compact);
+        assert!(!compact.contains("<input_schema>"));
+        assert!(!compact.contains("<definition_path>"));
+        assert!(compact.contains("GetMcpTools"));
+        assert!(compact.contains("tool_0"));
+
+        let full = compile_context(&context, "2026-12-04", McpCatalogMode::Full);
+        assert!(full.contains("<input_schema>"));
+        assert!(full.contains("without calling GetMcpTools first"));
+    }
+
+    #[test]
+    fn catalog_mode_keeps_full_render_for_root_or_small_catalogs() {
+        let large = catalog(100);
+        assert_eq!(mcp_catalog_mode(false, &large), McpCatalogMode::Full);
+        assert_eq!(mcp_catalog_mode(true, &catalog(1)), McpCatalogMode::Full);
+
+        // The client's `enabled` flag is not the switch: a subagent whose
+        // catalogue exceeds the threshold must compact regardless.
+        let mut unset_flag = large;
+        unset_flag.mcp_meta_tool_options.as_mut().unwrap().enabled = false;
+        assert_eq!(mcp_catalog_mode(true, &unset_flag), McpCatalogMode::Compact);
+    }
+
+    #[test]
+    fn compact_catalog_stays_small_for_the_issue_scenario() {
+        let context = catalog(367);
+        let full = compile_context(&context, "2026-12-04", McpCatalogMode::Full);
+        let compact = compile_context(&context, "2026-12-04", McpCatalogMode::Compact);
+        assert!(
+            crate::model::estimate_text_tokens(&full) > MCP_CATALOG_COMPACT_TOKENS,
+            "367 tools must cross the compact threshold"
+        );
+        assert!(
+            crate::model::estimate_text_tokens(&compact) < 20_000,
+            "the compact catalogue must leave room in a 244.8K budget"
+        );
+        assert_eq!(mcp_catalog_mode(true, &context), McpCatalogMode::Compact);
     }
 }

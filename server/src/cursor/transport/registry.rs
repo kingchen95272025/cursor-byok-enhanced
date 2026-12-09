@@ -231,6 +231,30 @@ impl TransportRegistry {
         self.inner.upstream.lock().await.contains_key(request_id)
     }
 
+    /// Whether the same completion was already accepted within the retry
+    /// window. This is a read-only probe: the slot is only recorded after the
+    /// completion has actually been queued into the conversation, so a batch
+    /// rejected by validation never blocks the client's corrected retry.
+    pub async fn background_completion_accepted(
+        &self,
+        conversation_id: &str,
+        tool_call_id: &str,
+    ) -> bool {
+        self.inner
+            .conversations
+            .background_completion_accepted(conversation_id, tool_call_id)
+            .await
+    }
+
+    /// Records an accepted completion after it was queued. Later resends stop
+    /// starting another model turn until the retry window expires.
+    pub async fn mark_background_completion(&self, conversation_id: &str, tool_call_id: &str) {
+        self.inner
+            .conversations
+            .mark_background_completion(conversation_id, tool_call_id)
+            .await;
+    }
+
     pub async fn wait_route(&self, request_id: &str) -> TransportRoute {
         loop {
             let changed = self.inner.route_changed.notified();

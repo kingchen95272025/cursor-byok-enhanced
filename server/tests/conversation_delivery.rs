@@ -116,7 +116,12 @@ async fn background_subagent_completion_starts_a_simulated_parent_turn() {
         .unwrap();
     drive_completion(
         &second,
-        completion_run("child-id-2", "reusable-parent-run-2", checkpoint),
+        completion_run_with_tool_call(
+            "child-id-2",
+            "reusable-parent-run-2",
+            checkpoint,
+            "task-call-2",
+        ),
     )
     .await;
 
@@ -132,7 +137,7 @@ async fn background_subagent_completion_starts_a_simulated_parent_turn() {
         runtime_ids,
         [
             "runtime:background-completed:BACKGROUND_TASK_KIND_SUBAGENT:child-id:task-call",
-            "runtime:background-completed:BACKGROUND_TASK_KIND_SUBAGENT:child-id-2:task-call"
+            "runtime:background-completed:BACKGROUND_TASK_KIND_SUBAGENT:child-id-2:task-call-2"
         ]
     );
 }
@@ -174,10 +179,11 @@ async fn background_completion_joins_the_active_run_instead_of_replacing_it() {
     let second_run = tokio::spawn(async move {
         drive_forwarded_completion(
             &second,
-            completion_run(
+            completion_run_with_tool_call(
                 "child-2",
                 "parent-run-2",
                 pb::ConversationStateStructure::default(),
+                "task-call-2",
             ),
         )
         .await
@@ -234,7 +240,7 @@ async fn retrying_one_background_completion_reuses_its_runtime_message() {
 
     provider.push(stop_response("model-call-2", "followed up again"));
     let second = registry.get_or_create("completion-retry-2").await.unwrap();
-    drive_completion(
+    drive_forwarded_completion(
         &second,
         completion_run("retry-child", "completion-retry-run-2", checkpoint),
     )
@@ -257,6 +263,11 @@ async fn retrying_one_background_completion_reuses_its_runtime_message() {
             })
             .count(),
         1
+    );
+    assert_eq!(
+        provider.requests().len(),
+        1,
+        "a resent completion must not start another model turn"
     );
 }
 
@@ -562,6 +573,31 @@ fn completion_run_with_detail(
     conversation_state: pb::ConversationStateStructure,
     detail: &str,
 ) -> pb::AgentClientMessage {
+    completion_run_full(child_id, run_id, conversation_state, detail, "task-call")
+}
+
+fn completion_run_with_tool_call(
+    child_id: &str,
+    run_id: &str,
+    conversation_state: pb::ConversationStateStructure,
+    tool_call_id: &str,
+) -> pb::AgentClientMessage {
+    completion_run_full(
+        child_id,
+        run_id,
+        conversation_state,
+        "child result",
+        tool_call_id,
+    )
+}
+
+fn completion_run_full(
+    child_id: &str,
+    run_id: &str,
+    conversation_state: pb::ConversationStateStructure,
+    detail: &str,
+    tool_call_id: &str,
+) -> pb::AgentClientMessage {
     pb::AgentClientMessage {
         message: Some(pb::agent_client_message::Message::RunRequest(
             pb::AgentRunRequest {
@@ -578,7 +614,7 @@ fn completion_run_with_detail(
                                     output_path: Some("/tmp/child.jsonl".into()),
                                     reason: pb::BackgroundTaskCompletionReason::TaskFinished as i32,
                                     subagent_id: Some(child_id.into()),
-                                    tool_call_id: Some("task-call".into()),
+                                    tool_call_id: Some(tool_call_id.into()),
                                     ..Default::default()
                                 }],
                             },

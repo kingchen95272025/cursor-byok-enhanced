@@ -14,6 +14,27 @@ use crate::{api::cursor::proxy, Error, Result};
 
 pub const BOOTSTRAP_STATSIG_PATH: &str = "/aiserver.v1.AnalyticsService/BootstrapStatsig";
 const AGENT_RETRIES_GATE: &str = "nal_agent_retries";
+/// Cursor only dispatches background-task completion wake-ups when this gate
+/// is on. Without a Cursor login the upstream Statsig bootstrap is rejected
+/// and the client falls back to our local one, so it must opt in explicitly;
+/// otherwise a Multitask subagent finishes in the background while the parent
+/// turn is never resumed.
+const LONG_RUNNING_JOBS_GATE: &str = "long_running_jobs";
+/// The local agent host only mirrors session background work (and therefore
+/// subagent completions) into the renderer while the agent store harness runs.
+/// Its gate defaults to off; without a Cursor login the client uses our local
+/// Statsig bootstrap, so it must be enabled here or Multitask completions are
+/// never dispatched back to the parent conversation.
+const AGENT_STORE_SYNC_GATE: &str = "agent_store_sync_client";
+/// Enables the local agent-host topology that owns background subagent
+/// sessions. The model loop stays on this backend because
+/// `agent_host_local_loop` remains off; only execution/session management
+/// moves to the local host, which is what mirrors and dispatches background
+/// task completions.
+const AGENT_HOST_GATE: &str = "cursor_agent_host";
+/// Cursor 3.27 的 `agent_host_local_loop` 会切换到全新的本地循环协议
+/// (RunInferenceRunRequest),桥接尚未实现,所以显式关闭,继续走经典 agent 循环。
+const LOCAL_LOOP_GATE: &str = "agent_host_local_loop";
 const LOCAL_RULE: &str = "local_enabled";
 
 #[derive(Clone, PartialEq, Message)]
@@ -52,6 +73,11 @@ fn patch_upstream(response: proxy::BufferedResponse) -> Result<Response<Body>> {
     let mut message = BootstrapStatsigResponse::decode(payload)?;
     let mut config = serde_json::from_str::<Value>(&message.config)?;
     enable_agent_retries(&mut config)?;
+    disable_local_loop(&mut config)?;
+    enable_long_running_jobs(&mut config)?;
+    enable_agent_store_sync(&mut config)?;
+    enable_agent_host(&mut config)?;
+    log_gates("upstream", &config);
     message.config = serde_json::to_string(&config)?;
     Ok(response.with_body(encode_unary(&message, framed)))
 }
@@ -67,7 +93,11 @@ fn local_response() -> Result<Response<Body>> {
             "customIDs": { "localUserID": "local_ultra" }
         },
         "has_updates": true,
-        "hash_used": "none",
+        // Cursor names this hash "djb2", but its clients compute
+        // `hash * 31 + charCode` in decimal. Declaring it keeps lookups
+        // pointing at the hashed keys this response emits; "none" made every
+        // lookup miss after bootstrap.
+        "hash_used": "djb2",
         "sdkParams": {
             "stableID": "local_ultra",
             "disableDiagnosticsLogging": true
@@ -75,6 +105,11 @@ fn local_response() -> Result<Response<Body>> {
         "time": generated_at_ms
     });
     enable_agent_retries(&mut config)?;
+    disable_local_loop(&mut config)?;
+    enable_long_running_jobs(&mut config)?;
+    enable_agent_store_sync(&mut config)?;
+    enable_agent_host(&mut config)?;
+    log_gates("local", &config);
     let message = BootstrapStatsigResponse {
         config: serde_json::to_string(&config)?,
         generated_at_ms,
@@ -97,7 +132,37 @@ fn local_response() -> Result<Response<Body>> {
 }
 
 fn enable_agent_retries(config: &mut Value) -> Result<()> {
-    let gate_key = statsig_key(config, AGENT_RETRIES_GATE);
+    set_gate(config, AGENT_RETRIES_GATE, true)
+}
+
+fn disable_local_loop(config: &mut Value) -> Result<()> {
+    set_gate(config, LOCAL_LOOP_GATE, false)
+}
+
+fn enable_long_running_jobs(config: &mut Value) -> Result<()> {
+    set_gate(config, LONG_RUNNING_JOBS_GATE, true)
+}
+
+fn enable_agent_host(config: &mut Value) -> Result<()> {
+    set_gate(config, AGENT_HOST_GATE, true)
+}
+
+fn enable_agent_store_sync(config: &mut Value) -> Result<()> {
+    set_gate(config, AGENT_STORE_SYNC_GATE, true)
+}
+
+/// Applies a gate under both its canonical name and its Statsig lookup key.
+/// The workbench checks the canonical name first and falls back to the hashed
+/// key, while Molten looks up only the hashed key; an entry missing from the
+/// path in use silently evaluates to the upstream value or the default.
+/// Publishing both keys keeps every client correct.
+fn set_gate(config: &mut Value, name: &str, enabled: bool) -> Result<()> {
+    let hashed = statsig_key(config, name);
+    let keys = if hashed == name {
+        vec![name.to_owned()]
+    } else {
+        vec![name.to_owned(), hashed]
+    };
     let root = config
         .as_object_mut()
         .ok_or_else(|| Error::Protocol("Statsig bootstrap config must be an object".into()))?;
@@ -106,8 +171,25 @@ fn enable_agent_retries(config: &mut Value) -> Result<()> {
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .ok_or_else(|| Error::Protocol("Statsig feature_gates must be an object".into()))?;
-    gates.insert(gate_key.clone(), enabled_gate(&gate_key));
+    for key in keys {
+        gates.insert(
+            key.clone(),
+            if enabled {
+                enabled_gate(&key)
+            } else {
+                disabled_gate(&key)
+            },
+        );
+    }
     Ok(())
+}
+
+fn disabled_gate(name: &str) -> Value {
+    let mut gate = enabled_gate(name);
+    if let Some(object) = gate.as_object_mut() {
+        object.insert("value".into(), Value::Bool(false));
+    }
+    gate
 }
 
 fn statsig_key(config: &Value, name: &str) -> String {
@@ -118,6 +200,10 @@ fn statsig_key(config: &Value, name: &str) -> String {
     }
 }
 
+/// Cursor's Statsig client hashes a gate name as `hash * 31 + charCode` over
+/// UTF-16 code units, truncated to 32 bits, and looks the gate up by that
+/// decimal string. Both the algorithm and the radix must match the client or
+/// every lookup misses, which silently leaves the gate at the upstream value.
 fn djb2(value: &str) -> String {
     value
         .encode_utf16()
@@ -125,6 +211,24 @@ fn djb2(value: &str) -> String {
             hash.wrapping_mul(31).wrapping_add(u32::from(character))
         })
         .to_string()
+}
+
+fn log_gates(source: &str, config: &Value) {
+    let gates: Vec<&str> = config
+        .get("feature_gates")
+        .and_then(Value::as_object)
+        .map(|gates| gates.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    let hash_used = config
+        .get("hash_used")
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    tracing::info!(
+        source,
+        hash_used,
+        ?gates,
+        "serving Cursor Statsig bootstrap"
+    );
 }
 
 fn enabled_gate(name: &str) -> Value {
@@ -173,4 +277,20 @@ fn encode_unary(message: &impl Message, framed: bool) -> Bytes {
     output.put_u32(payload.len() as u32);
     output.extend_from_slice(&payload);
     output.freeze()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn djb2_matches_cursor_statsig_keys() {
+        // Values computed with the client's own hash: `(hash * 31 + charCode)`
+        // over UTF-16 code units, truncated to 32 bits, emitted in decimal.
+        assert_eq!(djb2("agent_store_sync_client"), "1563501783");
+        assert_eq!(djb2("cursor_agent_host"), "2516219691");
+        assert_eq!(djb2("long_running_jobs"), "119294905");
+        assert_eq!(djb2("nal_agent_retries"), "101914982");
+        assert_eq!(djb2("agent_host_local_loop"), "1967931573");
+    }
 }

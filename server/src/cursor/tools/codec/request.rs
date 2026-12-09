@@ -136,10 +136,12 @@ pub fn request(id: u32, call: &ToolCall, context: &ExecContext) -> Result<pb::Ag
             prompt: string("prompt")?,
             readonly: false,
             resume_agent_id: optional_string("resume"),
-            run_in_background: call
-                .arguments
-                .get("run_in_background")
-                .and_then(Value::as_bool),
+            run_in_background: if crate::config::subagent_sync() {
+                // Sync mode: the client must execute this subagent inline.
+                Some(false)
+            } else {
+                call.arguments.get("run_in_background").and_then(Value::as_bool)
+            },
             continuation_config: None,
             parent_conversation_id: Some(context.conversation_id.clone()),
             interrupt: call.arguments.get("interrupt").and_then(Value::as_bool),

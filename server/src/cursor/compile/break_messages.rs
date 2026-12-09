@@ -20,6 +20,7 @@ use super::{context, images};
 pub(crate) enum RuntimeAction {
     Inject(pb::InjectContextAction),
     UserMessage(pb::UserMessageAction),
+    BackgroundCompletion(pb::BackgroundTaskCompletionAction),
 }
 
 pub(crate) async fn compile_user_message_action(
@@ -28,14 +29,15 @@ pub(crate) async fn compile_user_message_action(
     compiler: &PromptCompiler,
     blobs: &BlobSynchronizer,
 ) -> Result<CanonicalMessage> {
-    let user = action
+    let mut user = action
         .user_message
         .as_ref()
-        .ok_or_else(|| Error::Protocol("Cursor user message action has no UserMessage".into()))?;
+        .ok_or_else(|| Error::Protocol("Cursor user message action has no UserMessage".into()))?
+        .clone();
     if user.message_id.is_empty() {
-        return Err(Error::Protocol(
-            "Cursor user message action has no message_id".into(),
-        ));
+        // Agent-host runs do not assign message ids; keep the event identity
+        // stable across retries by deriving it from the text.
+        user.message_id = format!("local:{}", BlobId::digest(user.text.as_bytes()).to_base64());
     }
     let mode = if user.mode == pb::AgentMode::Unspecified as i32 {
         current_mode
@@ -59,7 +61,7 @@ pub(crate) async fn compile_user_message_action(
     compile(
         format!("user-message:{}", user.message_id),
         super::run::mode_from_proto(mode)?,
-        user,
+        &user,
         action.request_context.as_ref().unwrap_or(&empty_context),
         &action_context.join("\\n\\n"),
         compiler,
@@ -225,18 +227,26 @@ async fn compile_with_timestamp(
     .await
 }
 
-pub(super) fn compile_request_context(
-    event_id: &str,
+pub(super) fn compile_request_context_text(
     request_context: &pb::RequestContext,
-    history: &[CanonicalMessage],
-) -> Result<Option<CanonicalMessage>> {
+    mcp_mode: context::McpCatalogMode,
+) -> Result<String> {
     let time = Time::now(
         request_context
             .env
             .as_ref()
             .map(|env| env.time_zone.as_str()),
     )?;
-    let text = context::compile_context(request_context, &time.today);
+    Ok(context::compile_context(request_context, &time.today, mcp_mode))
+}
+
+pub(super) fn compile_request_context(
+    event_id: &str,
+    request_context: &pb::RequestContext,
+    history: &[CanonicalMessage],
+    mcp_mode: context::McpCatalogMode,
+) -> Result<Option<CanonicalMessage>> {
+    let text = compile_request_context_text(request_context, mcp_mode)?;
     if text.is_empty() {
         return Ok(None);
     }
