@@ -2,7 +2,7 @@
 
 本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.23**，对应插件 `0.2.64`。
 
-- 来源：插件仓库 `magpie-agent-cursor-bridge-enhanced` 的 `source.patch` 与 `source-linux.patch`；
+- 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
 - 原则：每条改动都可以在代码中定位，并尽量配有回归测试。文档与代码冲突时以代码为准。
 
@@ -99,8 +99,8 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ### 2.3 生命周期
 
-- **stdout 只承载事件**：`ready` / `catalogue` 两类 JSON 行；所有 tracing 日志写 stderr，避免污染插件的 ready 解析；
-- **stdin 守护**：独立线程阻塞读取 stdin，EOF 时触发退出；插件进程死亡不会留下孤儿 TLS 代理；
+- **stdout 只承载事件**：`ready` / `catalogue` 两类 JSON 行；所有 tracing 日志写 stderr，避免污染父进程的 ready 解析；
+- **stdin 守护**：独立线程阻塞读取 stdin，EOF 时触发退出；父进程死亡不会留下孤儿 TLS 代理；
 - **信号**：`Ctrl-C`、`SIGTERM` 优雅退出；退出时停止代理、关闭 registry、取消 axum 服务。
 
 ### 2.4 轻量模式与端口复用
@@ -109,7 +109,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 - SQLite `shared_cache` 内存库，保持一个常驻连接，避免连接回收后数据库与 schema 消失；
 - 迁移、查询、工具轮次与普通模式一致，但不创建/写入 `bridge.db`；
-- 内存库无法记住端口，插件通过 `CURSOR_BRIDGE_PROXY_PORT` 传入上次端口；端口被占用时由代理监听器回退随机端口并重新持久化。
+- 内存库无法记住端口；由插件托管时通过 `CURSOR_BRIDGE_PROXY_PORT` 传入上次端口，自托管可直接设置该变量；端口被占用时由代理监听器回退随机端口并重新持久化。
 
 ### 2.5 CA 与仅代理模式
 
@@ -309,8 +309,8 @@ is_background =
 
 - 允许在 amd64 容器内交叉编译 arm64；
 - 消除对目标系统 `libssl` 版本的依赖；
-- 依赖按 `cfg(target_os = "linux")` 限定，macOS/Windows 继续使用各自的 TLS 栈，与插件按平台应用补丁的方式一致；
-- `Cargo.lock` 补全 `openssl-src`，全新检出可直接 `--locked` 构建（插件构建脚本在 Linux 上仍会先做一次解析，因为上游锁文件本身不含该依赖）。
+- 依赖按 `cfg(target_os = "linux")` 限定，macOS/Windows 继续使用各自的 TLS 栈，与下游插件按平台分别构建的方式一致；
+- `Cargo.lock` 补全 `openssl-src`，全新检出可直接 `--locked` 构建，下游插件也直接使用该锁文件。
 
 ---
 

@@ -1,47 +1,60 @@
 # cursor-byok-enhanced
 
-> An enhanced engine fork of the archived [leookun/cursor-byok](https://github.com/leookun/cursor-byok) `v1.0.1`, powering the headless agent engine behind the [Magpie ↔ Grok Build (Cursor) bridge](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced).
+> A standalone local model gateway for Cursor, and the underlying engine of the [Magpie ↔ Grok Build (Cursor) bridge](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced). An enhanced fork of the archived [leookun/cursor-byok](https://github.com/leookun/cursor-byok) `v1.0.1`.
 
-[Companion plugin](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced) · [中文](./README.md) · [Change inventory](./docs/ENGINE-CHANGES.md) · [Build guide](./docs/BUILD.md) · [Sync workflow](./docs/SYNC.md)
+[Companion plugin (downstream consumer)](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced) · [中文](./README.md) · [Change inventory](./docs/ENGINE-CHANGES.md) · [Build guide](./docs/BUILD.md) · [Sync workflow](./docs/SYNC.md)
 
 ---
 
 ## What this repository is
 
-`cursor-byok-enhanced` is the engine-side enhancement branch of `cursor-byok`. The upstream project is a local model gateway for Cursor. This fork keeps the full upstream history and source tree, and adds the protocol compatibility, headless runtime, background-subagent handling, and Linux adaptations the Magpie bridge needs in practice.
+`cursor-byok-enhanced` is a **standalone** local model gateway for Cursor. It inherits the full upstream `cursor-byok` feature set: desktop app, model management, OpenAI / Anthropic protocols, agent tool calling, Skills, MCP, and session metrics. You can use it directly with your own model services without any plugin.
 
-It is not another end-user desktop release. It is:
+It is also the **underlying engine** of `magpie-agent-cursor-bridge-enhanced`: the plugin pins a release of this repository, clones its source, and builds `cursor-magpie-bridge` directly instead of patching upstream. The two repositories are an **independent project plus a downstream consumer**; this repository does not depend on the plugin to run.
 
-- the **enhanced source** of the bundled `cursor-magpie-bridge` engine shipped by `magpie-agent-cursor-bridge-enhanced`;
-- the **upstream origin** of the plugin's `source.patch` / `source-linux.patch` exports;
-- the single place where future engine changes land. The archived baseline at `$HOME/Code/tools/cursor-byok` is read-only reference material.
-
-The archive HEAD contains an upstream "external API" feature added after `v1.0.1`; this repository keeps that history unchanged, while the enhancement patches are exported only from commits after the archive HEAD.
+The archive HEAD contains an upstream "external API" feature added after `v1.0.1`; this repository keeps that history unchanged. Enhancement commits sit after the archive HEAD.
 
 Baseline: upstream `v1.0.1` (`2068ab2`), archive HEAD `31e9f5c`. Enhanced engine version: **0.2.23**, matching `engineVersion` in the plugin's `integrity.json` at plugin `0.2.64`.
 
-## How the two repositories fit together
+## Standalone use and downstream consumption
+
+### Standalone (no plugin)
 
 ```text
-Grok Build (Cursor) / Cursor client
-        │  BidiAppend / RunSSE over an HTTPS proxy
+Cursor / Grok Build (Cursor)
+        │ HTTPS (local proxy)
+        ▼
+cursor-byok-enhanced
+├── desktop app (apps/desktop + cursor-server)   ← configure models in the UI
+└── cursor-magpie-bridge (headless mode)         ← self-hosted via connection.json
+        │ OpenAI Chat Completions / Responses, Anthropic Messages
+        ▼
+your model services (OpenAI, Anthropic, any compatible gateway)
+```
+
+Protocol compatibility, agent tools, MCP, and background-subagent enhancements all apply to standalone use. Magpie is not required.
+
+### As the plugin engine
+
+```text
+Cursor / Grok Build (Cursor)
+        │ BidiAppend / RunSSE over an HTTPS proxy
         ▼
 magpie-agent-cursor-bridge-enhanced (Node plugin)
-        │  connection.json (catalogue, hot-reloaded every 2s)
-        │  CURSOR_BYOK_DATA_DIR / CURSOR_BRIDGE_* environment
-        │  stdin lifecycle + stdout ready/catalogue events
+        │ pins engine-0.2.23 and clones this repository directly
+        │ connection.json + CURSOR_BYOK_DATA_DIR / CURSOR_BRIDGE_* environment
         ▼
-cursor-byok-enhanced (this repository, Rust engine cursor-magpie-bridge)
-        │  OpenAI Chat Completions / Responses, Anthropic Messages
+cursor-magpie-bridge (this repository's headless entrypoint)
+        │ OpenAI Chat Completions / Responses, Anthropic Messages
         ▼
 Magpie gateway → model providers
 ```
 
 | Layer | Owns | Does not own |
 |---|---|---|
-| Plugin (Node) | install/upgrade, certificate trust, supervision, console, Cursor proxy settings, catalogue delivery | protocol translation, conversation state |
-| Engine (this repo) | local TLS proxy, Bidi decoding, prompt compilation, conversations and checkpoints, tool orchestration, provider forwarding, SQLite storage | Cursor binaries, account system, Magpie routing/billing |
-| Magpie | model catalogue, API keys, upstream routing and billing | Cursor private protocols |
+| This repository (independent) | local TLS proxy, Bidi protocol, prompt compilation, conversations/checkpoints, tool orchestration, provider forwarding, storage, desktop UI | Cursor binaries, account system; plugin installation/supervision |
+| Plugin (downstream) | install/upgrade, certificate trust, supervision, console, Cursor proxy settings, catalogue delivery | protocol translation, conversation state, engine source |
+| Magpie (plugin path only) | model catalogue, API keys, upstream routing and billing | Cursor private protocols |
 
 ## Enhancements over upstream
 
@@ -62,7 +75,19 @@ See [docs/ENGINE-CHANGES.md](./docs/ENGINE-CHANGES.md) for code locations and te
 
 ## Quick start
 
-### Build
+### Option 1: desktop app (standalone)
+
+Standalone use follows the upstream workflow: build the desktop app, configure model endpoints, API keys, and model ids in the UI, then point Cursor at the local gateway.
+
+```sh
+npm --prefix apps/desktop ci
+npm --prefix apps/desktop run build
+make build-desktop     # installer; use `make dev-desktop` for development
+```
+
+Desktop builds require the Tauri toolchain and platform dependencies; see [docs/BUILD.md](./docs/BUILD.md). Protocol, agent-tool, MCP, and background-subagent enhancements apply here as well.
+
+### Option 2: headless engine (self-hosted / plugin)
 
 ```sh
 cargo build --locked --release -p cursor-server --bin cursor-magpie-bridge
@@ -71,7 +96,7 @@ cargo build --locked --release -p cursor-server --bin cursor-magpie-bridge
 
 Cross builds for macOS Intel, Windows x64, and Linux x64/arm64 are covered in [docs/BUILD.md](./docs/BUILD.md).
 
-### Initialize the CA
+#### Initialize the CA
 
 ```sh
 export CURSOR_BYOK_DATA_DIR="$HOME/.local/share/cursor-byok-enhanced"
@@ -80,7 +105,7 @@ export CURSOR_BYOK_DATA_DIR="$HOME/.local/share/cursor-byok-enhanced"
 
 `--init-ca` only creates/loads the local CA; it **does not modify system trust**. Standalone users must make Cursor trust `ca/ca.crt`. The plugin installer handles trust and proxy takeover for its own deployments.
 
-### Connection file
+#### Connection file
 
 ```json
 {
@@ -96,12 +121,12 @@ export CURSOR_BYOK_DATA_DIR="$HOME/.local/share/cursor-byok-enhanced"
 
 Rules:
 
-- `gateway` must be a loopback `http://` URL (`127.0.0.1`, `localhost`, or `[::1]`) without credentials, query, or fragment;
+- `gateway` must be a loopback `http://` URL (`127.0.0.1`, `localhost`, or `[::1]`) without credentials, query, or fragment; any compatible gateway works, with Magpie being the usual plugin-path choice;
 - `key` must be non-empty; `model` must exist in `models`; ids must be unique;
 - `endpoint`: empty (default, OpenAI Responses API), `chat` (`/v1/chat/completions`), `responses` (`/v1/responses`), `anthropic` (Anthropic Messages);
-- `display_name` uses the first ` · ` segment of `name`; `group_name` is always `Magpie`.
+- `display_name` uses the first ` · ` segment of `name`; `group_name` is always `Magpie` (the plugin-path group).
 
-### Run
+#### Run
 
 ```sh
 export CURSOR_BYOK_DATA_DIR="$HOME/.local/share/cursor-byok-enhanced"
@@ -130,7 +155,7 @@ The connection file is hot-reloaded within 2 seconds and emits `{"event":"catalo
 
 ### Lifecycle
 
-- The plugin owns stdin. Closing stdin (or `SIGTERM` / `Ctrl-C`) shuts the engine down gracefully so no orphan TLS proxy remains;
+- The parent process owns stdin (the plugin when bundled). Closing stdin (or `SIGTERM` / `Ctrl-C`) shuts the engine down gracefully so no orphan TLS proxy remains;
 - The proxy binds `127.0.0.1:0` by default and prefers the persisted port, keeping Cursor's `http.proxy` valid across engine restarts;
 - Only loopback addresses are exposed.
 
@@ -149,7 +174,7 @@ A version bump touches three strings in `server/src/bin/cursor-magpie-bridge.rs`
 - Covered protocol breakpoints: Cursor 3.27 (`plan` field), 3.29+ (`data_binary`), 3.33 (completion headers); see the plugin repository for the full compatibility matrix. All other versions share the common path.
 - The local loop stays off: Statsig gate `agent_host_local_loop` is forced to `false`; `RunInferenceRunRequest` is not implemented.
 - No client modification: Cursor/Grok Build binaries, login, and accounts are untouched; Tab completion is not intercepted.
-- Upstream desktop code remains in the tree for history; maintenance focuses on `cursor-server` and `cursor-magpie-bridge`.
+- The desktop app is part of the standalone product: `apps/desktop` and `cursor-server` build and run on their own; the headless entrypoint is another way to run the same engine.
 
 ## Repository layout
 
@@ -194,11 +219,12 @@ Upstream CI (`.github/workflows/ci.yml`) runs fmt, clippy, and tests for the who
 
 - **Baseline**: `$HOME/Code/tools/cursor-byok` (archived, read-only). Never edit it in place.
 - **Changes land here.** Engine changes, formatting, and lockfile updates are committed in this repository.
-- **Export to the plugin**: the plugin still clones upstream and applies `source.patch` + `source-linux.patch`; those patches are exported from this repository's diff against the archive. Commands and version alignment are in [docs/SYNC.md](./docs/SYNC.md).
+- **Independent releases**: this repository releases on its own version line; the archive is a comparison baseline, not a runtime dependency.
+- **Downstream plugin**: `magpie-agent-cursor-bridge-enhanced` clones a pinned tag (`engine-0.2.23`) of this repository and builds `cursor-magpie-bridge` directly; it no longer maintains `source.patch`. Engine upgrades update the pinned tag/commit and rebuild the five platform binaries plus `integrity.json` digests. See [docs/SYNC.md](./docs/SYNC.md).
 - **Cross-references**: this README, the plugin README, and `THIRD_PARTY_NOTICES.md` link to each other.
 
 ## License and acknowledgements
 
 - Upstream: [leookun/cursor-byok](https://github.com/leookun/cursor-byok) `v1.0.1` (MIT, Copyright 2026 leookun). This fork keeps the original [LICENSE](./LICENSE) and full git history.
-- Companion plugin: [kingchen95272025/magpie-agent-cursor-bridge-enhanced](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced).
+- Downstream consumer: [kingchen95272025/magpie-agent-cursor-bridge-enhanced](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced) (builds this repository as its underlying engine).
 - This is an independent project, not affiliated with or endorsed by Cursor or its developers. Private protocols may change between client versions; verify compatibility before upgrading Cursor.

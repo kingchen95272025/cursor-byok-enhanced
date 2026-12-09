@@ -1,6 +1,6 @@
 # 构建与运行
 
-本文覆盖 `cursor-server` / `cursor-magpie-bridge` 的构建、测试、证书信任与常见故障。仓库中仍包含上游桌面端（`apps/desktop`）与完整 workspace；如果只想得到桥接引擎，只需构建 `cursor-server` 包。
+本文覆盖独立运行（桌面应用与无头模式）以及下游插件引擎的构建、测试、证书信任与常见故障。仓库包含上游桌面端（`apps/desktop`）与完整 workspace；无头构建只需要 `cursor-server` 包。
 
 ## 一、依赖
 
@@ -31,6 +31,17 @@ cargo build --locked --release -p cursor-server --bin cursor-magpie-bridge
 ```
 
 在目标发行版上构建可以获得与该系统一致的 glibc 基线。Debian/Ubuntu 需要 `build-essential`、`pkg-config`、`cmake`、`perl`；其余依赖由 Cargo 获取。本仓库已补全 `openssl-src` 锁文件，可直接使用 `--locked`；只有新增或修改依赖时才需要先运行 `cargo metadata --format-version 1` 重新解析。
+
+### 桌面应用（独立使用）
+
+```sh
+npm --prefix apps/desktop ci
+npm --prefix apps/desktop run check    # TypeScript / 前端检查
+make build-desktop                     # 生成桌面安装包
+make dev-desktop                       # 开发模式
+```
+
+桌面端由 Tauri 构建，Linux 需要 `libwebkit2gtk-4.1-dev`、`libayatana-appindicator3-dev`、`librsvg2-dev`、`patchelf` 等依赖；macOS/Windows 使用各自平台的工具链。
 
 ## 三、交叉编译
 
@@ -66,7 +77,7 @@ cargo build --locked --release --target x86_64-pc-windows-gnu \
 
 ### Linux x64 / arm64（Docker 交叉）
 
-Linux 补丁把 OpenSSL 改为 vendored，因此可以在 amd64 容器中交叉编译 arm64（需要 Debian 源与 `static.rust-lang.org` 可达）：
+本仓库在 Linux target 下使用 vendored OpenSSL，因此可以在 amd64 容器中交叉编译 arm64（需要 Debian 源与 `static.rust-lang.org` 可达）：
 
 ```sh
 # 以 rust:1-bookworm 为例，x64 原生编译、arm64 交叉编译
@@ -102,7 +113,7 @@ cargo run --example magpie_smoke -- http://127.0.0.1:<proxy-port> <model-hash>
 
 ## 五、证书信任
 
-引擎启动代理前要求 CA 已受信任；`--init-ca` 只创建 CA，不修改系统信任。插件安装器会自动完成以下步骤，独立使用时需要手动处理。
+引擎启动代理前要求 CA 已受信任；`--init-ca` 只创建 CA，不修改系统信任。由插件托管时，插件安装器会自动完成以下步骤；独立使用时需要手动处理。
 
 ### macOS
 
@@ -162,7 +173,7 @@ export CURSOR_BYOK_DATA_DIR="/absolute/data/dir"   # 必填、绝对路径
 | `CURSOR_BYOK_DATA_DIR is required` / `must be absolute` | 数据目录缺失或为相对路径 | 设置绝对路径 |
 | Cursor 菜单只有 Magpie 模型 | 默认 `LocalCatalogOnly` 行为 | 需要官方模型时设置 `CURSOR_BRIDGE_OFFICIAL_MODELS=1` |
 | 模型请求失败但引擎无响应 | 网关不是回环地址或连接文件字段缺失 | 检查 `gateway`、`key`、`model`、`models[].id` |
-| 引擎退出后 Cursor 仍指向旧代理 | 代理端口被复用/回退 | 插件会在下次启动时重新写入代理；独立使用时手动更新 `http.proxy` |
+| 引擎退出后 Cursor 仍指向旧代理 | 代理端口被复用/回退 | 由插件托管时，插件会在下次启动时重新写入代理；独立使用时手动更新 `http.proxy` |
 | 子代理一直显示运行中 | 客户端未派发完成通知 | 检查 Statsig gate 日志；确认未启用 `CURSOR_BRIDGE_SUBAGENT_MODE=sync` |
 | 需要看协议原文 | 解码失败 | 查看 `$TMPDIR/bidi-dump-<append_seqno>.bin` |
 
@@ -172,4 +183,18 @@ export CURSOR_BYOK_DATA_DIR="/absolute/data/dir"   # 必填、绝对路径
 ./cursor-magpie-bridge --version   # 期望 0.2.23
 ```
 
-版本改动时需要同步 `server/src/bin/cursor-magpie-bridge.rs` 的三处字符串（`--version`、Usage、User-Agent）与插件仓库的 `integrity.json`。完整流程见 [SYNC.md](./SYNC.md)。
+版本改动时需要同步 `server/src/bin/cursor-magpie-bridge.rs` 的三处字符串（`--version`、Usage、User-Agent）与下游插件的 `integrity.json`。完整流程见 [SYNC.md](./SYNC.md)。
+
+## 九、下游插件如何构建
+
+插件固定本仓库的引擎标签，直接克隆源码构建，不再对上游打补丁：
+
+```sh
+git clone --branch engine-0.2.23 --depth 1 \
+  https://github.com/kingchen95272025/cursor-byok-enhanced.git "$build/source"
+test "$(git -C "$build/source" rev-parse HEAD)" = "<pinned-commit>"
+cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
+  -p cursor-server --bin cursor-magpie-bridge
+```
+
+固定 commit 以插件构建脚本中的常量为准；升级标签与重建平台的流程见 [SYNC.md](./SYNC.md)。

@@ -1,38 +1,49 @@
 # cursor-byok-enhanced
 
-> 基于 [leookun/cursor-byok](https://github.com/leookun/cursor-byok) `v1.0.1` 归档版的增强分支，为 [Magpie ↔ Grok Build（Cursor）桥接](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced) 提供可直接托管的无头 Agent 引擎。
+> 独立可用的 Cursor 本地模型网关，同时也是 [Magpie ↔ Grok Build（Cursor）桥接](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced) 的底层引擎。基于 [leookun/cursor-byok](https://github.com/leookun/cursor-byok) `v1.0.1` 归档版的增强分支。
 
-[配套插件仓库](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced) · [English](./README-EN.md) · [增强清单](./docs/ENGINE-CHANGES.md) · [构建指南](./docs/BUILD.md) · [同步约定](./docs/SYNC.md)
+[配套插件（下游消费方）](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced) · [English](./README-EN.md) · [增强清单](./docs/ENGINE-CHANGES.md) · [构建指南](./docs/BUILD.md) · [同步约定](./docs/SYNC.md)
 
 ---
 
 ## 一、这是什么
 
-`cursor-byok-enhanced` 是 `cursor-byok` 的引擎侧增强分支。上游 `cursor-byok` 是一个运行在本机的 Cursor 模型网关；本仓库保留其全部源码与历史，并叠加了 Magpie 桥接在实际使用中需要的协议兼容、无头运行、后台子代理与 Linux 适配改动。
+`cursor-byok-enhanced` 是一个可以**独立运行**的 Cursor 本地模型网关。它继承上游 `cursor-byok` 的完整能力：桌面应用、模型管理、OpenAI / Anthropic 协议、Agent 工具调用、Skills、MCP 与会话指标；你可以直接用它把 Cursor 接到自己的模型服务，不需要任何插件。
 
-本仓库**不是**另一个面向终端用户的桌面发行版，而是：
-
-- 插件仓库 `magpie-agent-cursor-bridge-enhanced` 所随包引擎（`cursor-magpie-bridge`）的**增强源码**；
-- 插件中 `source.patch` / `source-linux.patch` 的**上游来源**：补丁从本仓库相对归档 HEAD 的差异导出；
-- 今后底层引擎改动的**唯一落点**；归档版 `$HOME/Code/tools/cursor-byok` 只作为只读基准。
-
-归档 HEAD 比 `v1.0.1` 多出上游自己的“外部 API”功能，本仓库一并保留完整历史；增强补丁只从归档 HEAD 之后导出，不包含这部分上游功能。
+同时，它也是 `magpie-agent-cursor-bridge-enhanced` 插件的**底层引擎**：插件固定引用本仓库的引擎版本，直接克隆源码并构建 `cursor-magpie-bridge`，不再对上游打补丁。两个仓库是**独立项目 + 下游消费者**的关系，本仓库不依赖插件即可使用。
 
 当前同步基线：上游 `v1.0.1`（`2068ab2`），归档 HEAD `31e9f5c`；增强引擎版本 **0.2.23**，对应插件 `0.2.64` 的 `integrity.json` 中 `engineVersion`。
 
-## 二、两层仓库的关系
+## 二、独立运行与下游消费
+
+### 2.1 独立使用（不依赖插件）
 
 ```text
-Grok Build（Cursor）/ Cursor 客户端
-        │  BidiAppend / RunSSE（HTTPS，经本机代理）
+Cursor / Grok Build（Cursor）
+        │ HTTPS（本机代理）
+        ▼
+cursor-byok-enhanced
+├── 桌面应用（apps/desktop + cursor-server）   ← 图形界面配置与管理模型
+└── cursor-magpie-bridge（无头模式）          ← connection.json 自托管
+        │ OpenAI Chat Completions / Responses、Anthropic Messages
+        ▼
+你的模型服务（OpenAI、Anthropic、任意兼容网关）
+```
+
+独立使用时，协议兼容、Agent 工具调用、MCP、后台子代理等增强全部生效；Magpie 不是必需组件。
+
+### 2.2 作为插件引擎
+
+```text
+Cursor / Grok Build（Cursor）
+        │ BidiAppend / RunSSE（HTTPS，经本机代理）
         ▼
 magpie-agent-cursor-bridge-enhanced（Node 插件）
-        │  connection.json（模型目录、每 2 秒热更新）
-        │  CURSOR_BYOK_DATA_DIR / CURSOR_BRIDGE_* 环境变量
-        │  stdin 生命周期 + stdout ready/catalogue 事件
+        │ 固定引用本仓库的 engine-0.2.23，直接克隆源码构建
+        │ connection.json + CURSOR_BYOK_DATA_DIR / CURSOR_BRIDGE_* 环境
         ▼
-cursor-byok-enhanced（本仓库，Rust 引擎 cursor-magpie-bridge）
-        │  OpenAI Chat Completions / Responses、Anthropic Messages
+cursor-magpie-bridge（本仓库的无头入口）
+        │ OpenAI Chat Completions / Responses、Anthropic Messages
         ▼
 Magpie 网关 → 模型服务商
 ```
@@ -41,9 +52,11 @@ Magpie 网关 → 模型服务商
 
 | 层 | 负责 | 不负责 |
 |---|---|---|
-| 插件（Node） | 安装与升级、证书信任、后台守护、控制台、Grok Build 代理设置、模型目录下发 | 协议转译、会话状态 |
-| 引擎（本仓库） | 本地 TLS 代理、Bidi 协议解码、Prompt 编译、会话与检查点、工具编排、模型请求转发、SQLite 存储 | Cursor 安装包、账号体系、Magpie 路由与计费 |
-| Magpie | 模型目录、API Key、上游模型路由与计费 | Cursor 私有协议 |
+| 本仓库（独立项目） | 本地 TLS 代理、Bidi 协议、Prompt 编译、会话与检查点、工具编排、模型转发、存储、桌面管理界面 | Cursor 安装包、账号体系；插件安装与守护 |
+| 插件（下游消费者） | 安装与升级、证书信任、后台守护、控制台、Grok Build 代理设置、模型目录下发 | 协议转译、会话状态、引擎源码 |
+| Magpie（仅插件路径） | 模型目录、API Key、上游模型路由与计费 | Cursor 私有协议 |
+
+归档 HEAD 比 `v1.0.1` 多出上游自己的“外部 API”功能，本仓库一并保留完整历史；本分支的增强提交位于归档 HEAD 之后。
 
 ## 三、相对上游的增强
 
@@ -64,7 +77,19 @@ Magpie 网关 → 模型服务商
 
 ## 四、快速开始
 
-### 4.1 构建
+### 4.1 方式一：桌面应用（独立使用）
+
+独立使用时与上游一致：构建桌面应用，在界面中配置模型端点、API Key 与模型 ID，再由 Cursor 使用本机网关。
+
+```sh
+npm --prefix apps/desktop ci
+npm --prefix apps/desktop run build
+make build-desktop     # 生成桌面安装包；开发调试可用 make dev-desktop
+```
+
+桌面端构建需要 Tauri 工具链与平台依赖，完整说明见 [docs/BUILD.md](./docs/BUILD.md)。协议兼容、Agent 工具、MCP 与后台子代理增强对桌面应用同样生效。
+
+### 4.2 方式二：无头引擎（自托管 / 插件）
 
 需要 Rust stable 工具链：
 
@@ -75,7 +100,7 @@ cargo build --locked --release -p cursor-server --bin cursor-magpie-bridge
 
 macOS Intel、Windows x64 交叉编译与 Linux x64/arm64（含 Docker 交叉）见 [docs/BUILD.md](./docs/BUILD.md)。
 
-### 4.2 初始化 CA
+#### 4.2.1 初始化 CA
 
 ```sh
 export CURSOR_BYOK_DATA_DIR="$HOME/.local/share/cursor-byok-enhanced"
@@ -84,12 +109,12 @@ export CURSOR_BYOK_DATA_DIR="$HOME/.local/share/cursor-byok-enhanced"
 
 `--init-ca` 只生成/加载本地 CA，**不会修改系统信任**。独立使用时需要自行让 Cursor 信任 `ca/ca.crt`；由插件安装时，插件会完成证书信任与代理接管。
 
-### 4.3 准备连接文件
+#### 4.2.2 准备连接文件
 
 ```json
 {
   "gateway": "http://127.0.0.1:3425/v1",
-  "key": "magpie-key",
+  "key": "gateway-key",
   "model": "group/model-a",
   "models": [
     { "id": "group/model-a", "name": "Model A · routing group", "context": 200000, "endpoint": "chat" },
@@ -100,12 +125,12 @@ export CURSOR_BYOK_DATA_DIR="$HOME/.local/share/cursor-byok-enhanced"
 
 约束：
 
-- `gateway` 必须是 `http://127.0.0.1`、`http://localhost` 或 `http://[::1]` 回环地址，且不能带用户名、密码、query、fragment；
+- `gateway` 必须是 `http://127.0.0.1`、`http://localhost` 或 `http://[::1]` 回环地址，且不能带用户名、密码、query、fragment；可以是任意兼容网关，插件路径下通常是 Magpie；
 - `key` 非空，`model` 必须出现在 `models` 中，`id` 不得重复；
 - `endpoint` 取值：空（默认，OpenAI Responses API）、`chat`（`/v1/chat/completions`）、`responses`（`/v1/responses`）、`anthropic`（Anthropic Messages）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分，避免选择器被三段长名截断；`group_name` 固定为 `Magpie`。
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分，避免选择器被三段长名截断；`group_name` 固定为 `Magpie`（插件路径的显示分组）。
 
-### 4.4 启动
+#### 4.2.3 启动
 
 ```sh
 export CURSOR_BYOK_DATA_DIR="$HOME/.local/share/cursor-byok-enhanced"
@@ -120,7 +145,7 @@ export CURSOR_BYOK_DATA_DIR="$HOME/.local/share/cursor-byok-enhanced"
 
 连接文件变化后 2 秒内热更新；成功输出 `{"event":"catalogue","models":N}`。文件非法或写入不完整时保留上一份完整目录，不会清空模型。
 
-## 五、运行契约（与插件的接口）
+## 五、无头模式运行契约（自托管 / 插件）
 
 ### 5.1 环境变量
 
@@ -134,7 +159,7 @@ export CURSOR_BYOK_DATA_DIR="$HOME/.local/share/cursor-byok-enhanced"
 
 ### 5.2 生命周期
 
-- stdin 由插件持有；stdin 关闭（或收到 `SIGTERM` / `Ctrl-C`）时优雅退出，避免留下孤儿 TLS 代理；
+- stdin 由父进程持有（插件或自托管 shell）；stdin 关闭（或收到 `SIGTERM` / `Ctrl-C`）时优雅退出，避免留下孤儿 TLS 代理；
 - 代理端口默认绑定 `127.0.0.1:0`，并优先复用数据库里记录的端口，保证 Cursor 的 `http.proxy` 在引擎重启后仍然有效；
 - 引擎只监听回环地址，不对外暴露服务。
 
@@ -153,7 +178,7 @@ export CURSOR_BYOK_DATA_DIR="$HOME/.local/share/cursor-byok-enhanced"
 - **已覆盖的协议断点**：Cursor 3.27（`plan` 字段）、3.29+（`data_binary`）、3.33（后台完成通知 header）；完整适配范围以插件仓库的兼容矩阵为准，其余版本走同一套公共路径。
 - **本地循环保持关闭**：Statsig gate `agent_host_local_loop` 被显式置为 `false`，继续使用经典 agent 循环；`RunInferenceRunRequest` 尚未实现。
 - **不修改客户端**：不修改 Cursor/Grok Build 安装包或二进制，不改变登录与账号体系，不接管 Tab 补全。
-- **桌面端源码仍在仓库中**：上游的桌面应用、管理 API 等代码保留以维持完整历史，但本分支的维护重点是 `cursor-server` 与 `cursor-magpie-bridge`。
+- **桌面应用是独立产品的一部分**：`apps/desktop` 与 `cursor-server` 可单独构建使用；无头入口只是同一引擎的另一种运行方式。
 
 ## 七、目录结构（关键部分）
 
@@ -179,7 +204,7 @@ server/
 docs/
 ├── ENGINE-CHANGES.md                 # 增强清单：现象 → 机制 → 代码落点 → 测试
 ├── BUILD.md                          # 三平台构建、测试与故障排查
-└── SYNC.md                           # 与归档基准、插件仓库的同步约定
+└── SYNC.md                           # 独立版本线与下游插件的版本约定
 ```
 
 行数为源码实测（不含空白与注释筛选，仅作规模参考）。上游架构原则见 [AGENTS.md](./AGENTS.md)。
@@ -194,15 +219,16 @@ cargo test -p cursor-server
 
 上游 CI（`.github/workflows/ci.yml`）在 Linux 上对整个 workspace 执行 fmt、clippy 与测试；桌面端与前端的构建保持不变。新增改动的测试覆盖见 `docs/ENGINE-CHANGES.md` 的「测试」一节。
 
-## 九、维护与同步
+## 九、维护与下游版本
 
 - **唯一基准**：`$HOME/Code/tools/cursor-byok`（归档版，只读）；不要在其中直接修改。
 - **改动落点**：本仓库。引擎改动、格式化、锁文件更新都在这里提交。
-- **导出到插件**：插件仍以 `source.patch` + `source-linux.patch` 的形式克隆上游并构建；补丁从本仓库相对归档版的差异导出。具体命令、版本对齐与验证步骤见 [docs/SYNC.md](./docs/SYNC.md)。
+- **独立发布**：本仓库按自身版本发布；归档基准只用于差异比较，不是运行时依赖。
+- **下游插件**：`magpie-agent-cursor-bridge-enhanced` 直接克隆本仓库的固定标签（`engine-0.2.23`）并构建 `cursor-magpie-bridge`，不再维护 `source.patch`。引擎升级时，插件更新固定标签/commit、重建五平台二进制与 `integrity.json` 摘要。详见 [docs/SYNC.md](./docs/SYNC.md)。
 - **相互引用**：本仓库 README 与插件仓库 README、`THIRD_PARTY_NOTICES.md` 互相链接，便于从任一端找到引擎源码与消费方。
 
 ## 十、许可证与致谢
 
 - 上游项目：[leookun/cursor-byok](https://github.com/leookun/cursor-byok) `v1.0.1`（MIT，Copyright 2026 leookun）；本仓库保留原始 [LICENSE](./LICENSE) 与完整 git 历史。
-- 配套插件：[kingchen95272025/magpie-agent-cursor-bridge-enhanced](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced)。
+- 下游消费方：[kingchen95272025/magpie-agent-cursor-bridge-enhanced](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced)（直接构建本仓库作为其底层引擎）。
 - 本仓库是独立项目，与 Cursor 及其开发者无关联，也未获其认可。Cursor 私有协议可能随版本变化，升级客户端前请先确认引擎兼容性。

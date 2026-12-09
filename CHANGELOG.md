@@ -6,7 +6,9 @@
 ## 0.2.23 — 2026-12-09
 
 首次把 `magpie-agent-cursor-bridge-enhanced` 对底层引擎的全部改动同步到本仓库，基线为
-`leookun/cursor-byok` 归档 HEAD `31e9f5c`。完整说明见 [docs/ENGINE-CHANGES.md](./docs/ENGINE-CHANGES.md)。
+`leookun/cursor-byok` 归档 HEAD `31e9f5c`。本仓库作为**独立可用的网关与桌面应用**发布，
+同时被下游插件直接作为底层引擎构建；发布标签 `engine-0.2.23`。完整说明见
+[docs/ENGINE-CHANGES.md](./docs/ENGINE-CHANGES.md)。
 
 ### 协议与传输
 
