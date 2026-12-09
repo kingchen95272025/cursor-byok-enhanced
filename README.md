@@ -14,7 +14,7 @@
 
 - 插件仓库 `magpie-agent-cursor-bridge-enhanced` 所随包引擎（`cursor-magpie-bridge`）的**增强源码**；
 - 插件中 `source.patch` / `source-linux.patch` 的**上游来源**：补丁从本仓库相对归档 HEAD 的差异导出；
-- 今后底层引擎改动的**唯一落点**；归档版 `/Users/chenkangxi/Code/tools/cursor-byok` 只作为只读基准。
+- 今后底层引擎改动的**唯一落点**；归档版 `$HOME/Code/tools/cursor-byok` 只作为只读基准。
 
 归档 HEAD 比 `v1.0.1` 多出上游自己的“外部 API”功能，本仓库一并保留完整历史；增强补丁只从归档 HEAD 之后导出，不包含这部分上游功能。
 
@@ -196,7 +196,7 @@ cargo test -p cursor-server
 
 ## 九、维护与同步
 
-- **唯一基准**：`/Users/chenkangxi/Code/tools/cursor-byok`（归档版，只读）；不要在其中直接修改。
+- **唯一基准**：`$HOME/Code/tools/cursor-byok`（归档版，只读）；不要在其中直接修改。
 - **改动落点**：本仓库。引擎改动、格式化、锁文件更新都在这里提交。
 - **导出到插件**：插件仍以 `source.patch` + `source-linux.patch` 的形式克隆上游并构建；补丁从本仓库相对归档版的差异导出。具体命令、版本对齐与验证步骤见 [docs/SYNC.md](./docs/SYNC.md)。
 - **相互引用**：本仓库 README 与插件仓库 README、`THIRD_PARTY_NOTICES.md` 互相链接，便于从任一端找到引擎源码与消费方。

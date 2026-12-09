@@ -8,7 +8,7 @@
 - 上游 commit：`2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
 - 许可证：MIT（Copyright 2026 leookun），见 [LICENSE](./LICENSE)
-- 本机只读基准：`/Users/chenkangxi/Code/tools/cursor-byok`
+- 本机只读基准：`$HOME/Code/tools/cursor-byok`
 - 配套插件：https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced
 
 原作者已归档 `leookun/cursor-byok`。归档 HEAD 比 `v1.0.1` 多出上游自己的“外部 API”功能提交；本仓库保留这些提交与完整 git 历史，增强提交位于归档 HEAD 之后。

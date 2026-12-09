@@ -14,7 +14,7 @@ It is not another end-user desktop release. It is:
 
 - the **enhanced source** of the bundled `cursor-magpie-bridge` engine shipped by `magpie-agent-cursor-bridge-enhanced`;
 - the **upstream origin** of the plugin's `source.patch` / `source-linux.patch` exports;
-- the single place where future engine changes land. The archived baseline at `/Users/chenkangxi/Code/tools/cursor-byok` is read-only reference material.
+- the single place where future engine changes land. The archived baseline at `$HOME/Code/tools/cursor-byok` is read-only reference material.
 
 The archive HEAD contains an upstream "external API" feature added after `v1.0.1`; this repository keeps that history unchanged, while the enhancement patches are exported only from commits after the archive HEAD.
 
@@ -192,7 +192,7 @@ Upstream CI (`.github/workflows/ci.yml`) runs fmt, clippy, and tests for the who
 
 ## Maintenance and sync
 
-- **Baseline**: `/Users/chenkangxi/Code/tools/cursor-byok` (archived, read-only). Never edit it in place.
+- **Baseline**: `$HOME/Code/tools/cursor-byok` (archived, read-only). Never edit it in place.
 - **Changes land here.** Engine changes, formatting, and lockfile updates are committed in this repository.
 - **Export to the plugin**: the plugin still clones upstream and applies `source.patch` + `source-linux.patch`; those patches are exported from this repository's diff against the archive. Commands and version alignment are in [docs/SYNC.md](./docs/SYNC.md).
 - **Cross-references**: this README, the plugin README, and `THIRD_PARTY_NOTICES.md` link to each other.

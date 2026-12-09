@@ -6,9 +6,9 @@
 
 | 角色 | 位置 | 权限 | 职责 |
 |---|---|---|---|
-| 归档基准 | `/Users/chenkangxi/Code/tools/cursor-byok` | **只读** | 上游 `leookun/cursor-byok` 归档后的最终版本（HEAD `31e9f5c`，含 `v1.0.1` 及其后的外部 API 功能）；所有差异比较的基准 |
-| 增强仓库 | `/Users/chenkangxi/Code/tools/cursor-byok-enhanced`（`kingchen95272025/cursor-byok-enhanced`） | 可写 | 引擎改动的唯一落点；保留上游完整历史，增强提交位于 `31e9f5c` 之后 |
-| 插件仓库 | `/Users/chenkangxi/Code/tools/magpie-agent-cursor-bridge-enhanced` | 可写 | 消费方：随包二进制、`source.patch` / `source-linux.patch`、安装与守护 |
+| 归档基准 | `$HOME/Code/tools/cursor-byok` | **只读** | 上游 `leookun/cursor-byok` 归档后的最终版本（HEAD `31e9f5c`，含 `v1.0.1` 及其后的外部 API 功能）；所有差异比较的基准 |
+| 增强仓库 | `$HOME/Code/tools/cursor-byok-enhanced`（`kingchen95272025/cursor-byok-enhanced`） | 可写 | 引擎改动的唯一落点；保留上游完整历史，增强提交位于 `31e9f5c` 之后 |
+| 插件仓库 | `$HOME/Code/tools/magpie-agent-cursor-bridge-enhanced` | 可写 | 消费方：随包二进制、`source.patch` / `source-linux.patch`、安装与守护 |
 
 基线信息：
 
@@ -23,7 +23,7 @@
 ### 1. 在增强仓库工作
 
 ```sh
-cd /Users/chenkangxi/Code/tools/cursor-byok-enhanced
+cd $HOME/Code/tools/cursor-byok-enhanced
 git switch -c feat/<topic>
 # 修改 server/ 或 protocols/
 cargo fmt --all
@@ -53,8 +53,8 @@ cargo test -p cursor-server
 插件构建仍执行“克隆 `v1.0.1` → 应用 `source.patch` → 应用 `source-linux.patch`”，因此补丁必须保持两段式：
 
 ```sh
-cd /Users/chenkangxi/Code/tools/cursor-byok-enhanced
-PLUGIN=/Users/chenkangxi/Code/tools/magpie-agent-cursor-bridge-enhanced
+cd $HOME/Code/tools/cursor-byok-enhanced
+PLUGIN=$HOME/Code/tools/magpie-agent-cursor-bridge-enhanced
 BASE=31e9f5cbc98a7d28cffcb5efbb9323cd3e143354
 
 # 主补丁：协议、服务端、示例（不含 Linux 专属部分）
@@ -92,7 +92,7 @@ git -C /tmp/verify-byok apply --check "$PLUGIN/source-linux.patch"
 ### 5. 推送与发布
 
 ```sh
-cd /Users/chenkangxi/Code/tools/cursor-byok-enhanced
+cd $HOME/Code/tools/cursor-byok-enhanced
 git push origin main
 ```
 
@@ -108,7 +108,7 @@ git push origin main
 
 ## 四、禁止事项
 
-- 不在归档目录 `/Users/chenkangxi/Code/tools/cursor-byok` 中修改、提交或变基；
+- 不在归档目录 `$HOME/Code/tools/cursor-byok` 中修改、提交或变基；
 - 不手工编辑 `source.patch` / `source-linux.patch`（它们是从本仓库导出的产物）；
 - 不提交 `target/`、构建临时目录或平台二进制；
 - 不把插件的私有机密（网关 Key、真实连接文件）写入本仓库。
