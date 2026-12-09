@@ -54,7 +54,7 @@
 ### Linux
 
 - 证书信任接受系统锚点、Cursor `argv.json` 与安装器写入的 NSS 指纹（`ca/trusted.json`），无需 root。
-- `openssl-sys` 改为 vendored，支持 amd64 容器交叉编译 arm64；补全 `openssl-src` 锁文件。
+- `openssl-sys` 在 Linux target 下改为 vendored，支持 amd64 容器交叉编译 arm64；macOS/Windows 保持原生 TLS；补全 `openssl-src` 锁文件。
 
 ### 质量
 

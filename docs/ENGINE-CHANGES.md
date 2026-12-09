@@ -305,10 +305,11 @@ is_background =
 
 ### 7.2 vendored OpenSSL
 
-`server/Cargo.toml` 增加 `openssl-sys = { version = "0.9", features = ["vendored"] }`：
+`server/Cargo.toml` 在 **Linux target** 下增加 `openssl-sys = { version = "0.9", features = ["vendored"] }`：
 
 - 允许在 amd64 容器内交叉编译 arm64；
 - 消除对目标系统 `libssl` 版本的依赖；
+- 依赖按 `cfg(target_os = "linux")` 限定，macOS/Windows 继续使用各自的 TLS 栈，与插件按平台应用补丁的方式一致；
 - `Cargo.lock` 补全 `openssl-src`，全新检出可直接 `--locked` 构建（插件构建脚本在 Linux 上仍会先做一次解析，因为上游锁文件本身不含该依赖）。
 
 ---
