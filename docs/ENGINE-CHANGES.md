@@ -1,0 +1,343 @@
+# 引擎增强清单
+
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.23**，对应插件 `0.2.64`。
+
+- 来源：插件仓库 `magpie-agent-cursor-bridge-enhanced` 的 `source.patch` 与 `source-linux.patch`；
+- 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
+- 原则：每条改动都可以在代码中定位，并尽量配有回归测试。文档与代码冲突时以代码为准。
+
+## 总览
+
+| 领域 | 改动 | 主要文件 |
+|---|---|---|
+| 上行协议 | `data_binary` / hex 双编码；容忍 3.27 tag 7；模型无关 append 路由到本地 | `api/cursor/bidi.rs`、`api/cursor/handlers.rs`、`protocols/cursor/agent_v1.proto` |
+| 无头入口 | 新增 `cursor-magpie-bridge` 二进制、目录热更新、CA 初始化、生命周期 | `bin/cursor-magpie-bridge.rs`、`config.rs`、`local_app/mod.rs` |
+| Statsig / 目录 | 后台任务 gate、agent host gate、djb2 十进制、`LocalCatalogOnly`、Auto 隐藏、合并降级 | `cursor/services/analytics.rs`、`cursor/services/model_catalog.rs` |
+| 子代理完成 | header 兼容、结构校验、5 分钟去重、活跃流注入 / 重放 / 唤醒、状态回写 | `cursor/compile/*`、`cursor/conversation/*`、`cursor/checkpoint/*` |
+| MCP 大目录 | 子代理超过 8,000 tokens 时紧凑渲染；投影只保留最新 request-context | `cursor/compile/context.rs`、`model/projection.rs`、`run/engine.rs` |
+| 存储 | 目录原子替换；轻量内存库；端口持久化 | `store/models.rs`、`store/sqlite.rs` |
+| Linux | 用户级证书信任判定；vendored OpenSSL | `local_app/ca/mod.rs`、`server/Cargo.toml`、`Cargo.lock` |
+
+---
+
+## 1. 上行协议与传输
+
+### 1.1 `BidiAppend` 双编码（Cursor 3.29+）
+
+**现象**：Cursor 3.29+ 由客户端 gate `bidi_append_binary_encoding_disabled`（默认关闭）控制，默认把 `AgentClientMessage` 放进 `data_binary`（tag 4）而不是 hex `data`（tag 1）。上游把 `data_binary` 视为“未抓取的协议”，返回 `InvalidArgument`。客户端丢弃这条上行消息，但下行 `RunSSE` 仍保持打开，30 秒无数据后触发 stall detector，界面提示 “Connection stalled”。
+
+**机制**（`server/src/api/cursor/bidi.rs`）：
+
+```text
+data_binary 非空 → 原始 protobuf 字节
+否则 data 非空  → hex 解码
+否则             → Protocol 错误
+        │
+        ▼
+同一个 AgentClientMessage 解码器
+```
+
+- 判断依据是字段是否为空，不是版本号或 User-Agent：客户端灰度回退到 hex 时自动走另一分支；
+- 两条通道承载的是同一条消息，不维护两套协议实现；
+- 解码失败时把原始字节写入 `$TMPDIR/bidi-dump-<append_seqno>.bin`，可直接用 `protoc --decode` 复现。
+
+### 1.2 `ConversationStateStructure.plan` 移除（Cursor 3.27）
+
+Cursor 3.27 在 tag 7 发送非长度分隔的 wire type。上游声明 `optional bytes plan = 7`，导致整条 `AgentRunRequest` 解码失败。增强版删除该字段声明；protobuf 对未知 tag 按 wire type 跳过，请求得以继续解析。
+
+### 1.3 模型无关 append 路由到本地
+
+**现象**：agent-host transport 可能先发送心跳、exec 结果等不含模型的 append；失败重试也会用新的 request id。上游要求第一条 append 必须选择模型，否则返回 `Protocol` 错误。
+
+**机制**（`server/src/api/cursor/handlers.rs`）：未知且不含模型的 stream 视为本地 BYOK 流，而不是上游订阅流；日志记录 `routing model-less append to BYOK provider`。上游流总会在第一条 append 标识模型，因此不会误伤官方流。
+
+### 1.4 后台完成通知的 parent header 兼容（Cursor 3.33）
+
+**现象**：Cursor 3.33 的 `background_task_completion` 只带 `x-parent-request-id` / `x-root-parent-request-id`，父工具调用 id 在请求体 `BackgroundTaskCompletion.tool_call_id` 中；同一 `request_id` 的后续 append（心跳、exec 结果）完全不带 parent header。上游要求两个 header 同时存在，两种请求都被 400 拒绝，客户端把任务标为 “Stopped with error” 并约每 90 秒重试。
+
+**机制**：
+
+- `parent_headers(headers, fallback_tool_call_id)`：header 缺失时用请求体补全 tool call id；
+- 已绑定 parent 的 transport，后续 append 复用原 parent，不再要求重复 header（`parent_known`）；
+- 无法确定父 transport 的完成通知不再静默确认，而是按“客户端派发的普通 Run”在当前 transport 上执行（详见 4.4）。
+
+### 1.5 用户消息 id 稳定化
+
+agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在缺失时用文本摘要生成 `local:<base64>`（`BlobId::digest(text)`），保证重试幂等，不会产生重复回合。改动位于 `compile/break_messages.rs` 与 `compile/run.rs`。
+
+---
+
+## 2. 无头入口与生命周期
+
+### 2.1 `cursor-magpie-bridge`
+
+`server/src/bin/cursor-magpie-bridge.rs` 是独立二进制，不打开桌面端数据库，也不写 Cursor 设置：
+
+```text
+参数：
+  --version          → 输出 0.2.23
+  --help / 无参数     → 用法
+  --init-ca          → 初始化本地 CA（不修改系统信任）
+  CONNECTION.json    → 正常启动
+环境：
+  CURSOR_BYOK_DATA_DIR 必填、绝对路径
+```
+
+启动流程：校验目录 → 读取并校验 connection.json → 建立 Store（默认文件库 / 轻量内存库）→ 原子替换模型目录 → 构建 provider / plugin / transport registry → 启动后端 axum 服务（`127.0.0.1:0`）→ 启动本地 TLS 代理 → stdout 输出就绪事件。
+
+### 2.2 目录校验与热更新
+
+`catalogue()` 的校验：
+
+- `gateway` 必须是 `http://` 且 host 为 `127.0.0.1` / `localhost` / `[::1]`，不带用户名、密码、query、fragment；
+- `key` 非空；`model` 必须存在于 `models`；
+- `id` 不得重复；
+- `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；
+- 选中模型排在第一位；`display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.23`。
+
+运行期间每 2 秒读取连接文件：内容变化且校验通过才调用 `replace_bridge_models` 原子替换；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。
+
+### 2.3 生命周期
+
+- **stdout 只承载事件**：`ready` / `catalogue` 两类 JSON 行；所有 tracing 日志写 stderr，避免污染插件的 ready 解析；
+- **stdin 守护**：独立线程阻塞读取 stdin，EOF 时触发退出；插件进程死亡不会留下孤儿 TLS 代理；
+- **信号**：`Ctrl-C`、`SIGTERM` 优雅退出；退出时停止代理、关闭 registry、取消 axum 服务。
+
+### 2.4 轻量模式与端口复用
+
+`CURSOR_BRIDGE_RUN_MODE=lite` 时使用 `Store::connect_lite()`：
+
+- SQLite `shared_cache` 内存库，保持一个常驻连接，避免连接回收后数据库与 schema 消失；
+- 迁移、查询、工具轮次与普通模式一致，但不创建/写入 `bridge.db`；
+- 内存库无法记住端口，插件通过 `CURSOR_BRIDGE_PROXY_PORT` 传入上次端口；端口被占用时由代理监听器回退随机端口并重新持久化。
+
+### 2.5 CA 与仅代理模式
+
+`initialize_bridge_ca()`（`local_app/mod.rs`）只调用 `CaManager::initialize_local()`，不安装系统信任。`CursorHarness::start_proxy_only()` / `stop_proxy_only()` 把“只运行回环代理”从桌面 Harness 中拆出：
+
+- 启动前要求 CA 状态为 `Ready`，否则拒绝启动；
+- 代理端口优先复用 Store 中持久化的端口；
+- 不触碰 Cursor 设置、账号或桌面进程。
+
+---
+
+## 3. Statsig、模型目录与渲染
+
+### 3.1 Statsig gate
+
+`cursor/services/analytics.rs` 在本地 bootstrap 与上游 bootstrap 两条路径同时设置：
+
+| Gate | 值 | 原因 |
+|---|---|---|
+| `long_running_jobs` | `true` | 客户端只有在该 gate 开启时才派发后台任务完成通知 |
+| `agent_store_sync_client` | `true` | 本地 agent host 需要把后台会话同步回渲染进程 |
+| `cursor_agent_host` | `true` | 启用本地 agent-host 拓扑以管理后台子代理会话 |
+| `agent_host_local_loop` | `false` | 避免切换到尚未实现的 `RunInferenceRunRequest` 本地循环 |
+| `nal_agent_retries` | `true` | 保留上游已有的重试行为 |
+
+每个 gate 同时写入**字面名**与 **Statsig 哈希键**：workbench 先查字面名再查哈希键，Molten 只查哈希键；缺任意一条都会静默回落到上游值或默认值。
+
+### 3.2 djb2 修正
+
+Cursor 客户端称该哈希为 `djb2`，但实际算法是 `hash * 31 + charCode`（UTF-16 code unit），截断 32 位后以**十进制**字符串作为键。旧实现使用 `5381 * 33 ^ c` 的 base36，键不匹配。增强版：
+
+- 使用正确算法与十进制输出；
+- 本地 bootstrap 的 `hash_used` 返回 `"djb2"`（上游为 `"none"`，导致所有哈希键查找 miss）；
+- 日志记录 `source`、`hash_used` 与 gate 列表；
+- 单元测试固定了 5 个 gate 的哈希值。
+
+### 3.3 `LocalCatalogOnly` 与 Auto 隐藏
+
+默认模式下，路由器额外挂一层 `LocalCatalogOnly`：
+
+- `AvailableModels` / `GetUsableModels` 完全不请求上游，只返回本地 Magpie 目录；
+- 响应 field 15 写入 `display_configuration`：`hide_routed_model_view = true`，并附带**空的** `named_view_to_routed_model_view_no_button`（NoButton）。空消息必须显式编码存在，才能覆盖客户端缓存的 Auto 控件；
+- 测试断言 `bridge must not fetch a subscription catalogue`，即登录与上游可用与否都不轮询订阅目录。
+
+### 3.4 官方目录合并模式
+
+`CURSOR_BRIDGE_OFFICIAL_MODELS=1` 时不挂 `LocalCatalogOnly`：
+
+- 上游目录原样透传，Magpie 模型追加其后；
+- 不再注入 `display_configuration`，Auto 视图随官方响应恢复；
+- 官方模型请求因 `model_hash` 查表未命中而原样转发上游；Magpie 模型仍走本地 provider。
+
+### 3.5 合并失败降级
+
+`catalog_response()` 在合并失败（压缩帧、无法解析的上游报文等）时回退本地目录并记录警告，而不是把 500 抛给客户端导致模型菜单整体不可用。上游不可达时同样降级。
+
+### 3.6 短名只动渲染层
+
+`short_name()` 取 `name` 第一个 ` · ` 之前的部分，避免 Magpie 的 `模型名 · 路由组/提供商` 变成三段长名。`display_name` 之外的两个字段不动：`tooltip_data` 仍为 `Magpie / <id>`，`model_id` 参与哈希与路由，保持原值。
+
+---
+
+## 4. 后台子代理完成链路
+
+### 4.1 完成通知进入运行时
+
+上游把 `BackgroundTaskCompletionAction` 当作 unsupported action 丢弃。增强版：
+
+- `ConversationAction::BackgroundCompletion` 编译为运行时事件；
+- 活跃流上收到完成通知：注入 `RuntimeAction::BackgroundCompletion`，按工具轮次中断并继续对话（`conversation/output.rs`）；
+- 流已结束：用完成通知重放上一份请求，启动新的 generation（`conversation/runtime.rs`）；
+- 会话结束时把 assistant 最后文本写入 `TurnCompleted { final_text }`，用于生成完成通知的 detail。
+
+### 4.2 结构校验先于去重
+
+`validate_background_completion_structure()` 在任何状态变更前执行：
+
+- 每个 completion 必须有 `tool_call_id`；
+- `(kind, tool_call_id)` 在批内不得重复；
+- 未知 kind / reason 直接拒绝。
+
+这样，被拒绝的批次不会占用后续修正重试所需的去重槽。只有 `TaskFinished` 的 completion 会消耗去重槽；`TaskProgress` 与 reparent 通知共享 tool call id，但不会提前占位。
+
+### 4.3 子代理 id 恢复
+
+客户端重试时可能省略 `subagent_id`。checkpoint 在 Task 调用派发时已把父 tool call id 绑定到子代理（`subagent_id_for_tool_call()`），完成通知可据此恢复；无法恢复才拒绝。
+
+### 4.4 三条完成路径
+
+```text
+completion 到达
+├── 活跃 Run 正在 Running → 注入运行时 → 打断当前 round → 继续父对话
+├── 有上一代 request，流空闲 → 原 request + completion action 重放 → 新 generation
+└── 无 parent header，客户端自行派发 → 当前 transport 当普通 Run 执行
+```
+
+服务端主动唤醒保留为兜底：子代理登记为后台任务后，parent transport 仍存活时可通过 `WakeBackgroundCompletion` 命令唤醒；唤醒期间新到的 completion 合并进下一次唤醒（`wake_pending`），不会并发启动相互竞争的 generation。父 transport 已结束时则不再推送，交由客户端自行派发。
+
+### 4.5 5 分钟幂等去重
+
+`ConversationRegistry` 维护 `conversation_id + tool_call_id → Instant`：
+
+- 完成通知**入队后**才记录（`mark_background_completion`），被拒绝的批次不占用槽位；
+- 同一 completion 在 5 分钟内重发视为 duplicate；
+- duplicate 若落在自己的新 transport 上，`FinishDuplicate` 正常结束该 `RunSSE`，不触碰仍在运行的原始请求；
+- duplicate 若共享原 transport，直接返回 200 空确认，避免截断原请求。
+
+### 4.6 checkpoint 状态回写
+
+`record_subagent_completions()` 把 `BackgroundTaskStatus` 映射为 `SubagentRunStatus`（Success / Error / Aborted），写入 `completed_timestamp_ms`、`completion_reason`，并刷新子代理状态的 `last_used_timestamp_ms`。否则 checkpoint 永远报告 `Backgrounded`，Cursor 显示为 Stopped。
+
+### 4.7 前后台语义取并集
+
+`Task` 工具结果渲染（`tools/tool_call_result/exec/render.rs`）：
+
+```text
+is_background =
+  !subagent_sync
+  && (客户端 background_reason != Unspecified
+      || 模型参数 run_in_background == true)
+```
+
+任一信号为真即按后台处理，避免异步模式被降级；模型显式同步且客户端同步完成时，结果直接回到模型循环，不经过后台状态机。
+
+### 4.8 同步子代理模式
+
+`CURSOR_BRIDGE_SUBAGENT_MODE=sync` 时：
+
+- 下行 `TaskArgs.run_in_background` 强制为 `false`，由客户端内联执行；
+- `is_background` 恒为 false；
+- 同步子代理不会登记为后台任务，完成通知也不会再唤醒父会话，防止答案执行两遍。
+
+### 4.9 回合结束与空闲窗口
+
+父回合在后台子代理仍运行时也正常结束，不再为了等待服务端推送而长时间挂起。`CONTINUATION_IDLE_TIMEOUT` 为 2 秒：回合结束后 transport 很快释放，避免输入框长期停留在运行态；完成通知由客户端在新 transport 上派发（主路径），服务端唤醒仅在 parent transport 仍存活时兜底。
+
+---
+
+## 5. MCP 大目录与请求上下文投影
+
+### 5.1 紧凑渲染
+
+`compile/context.rs`：
+
+- 仅当 `subagent_type_name.is_some()` 且完整 MCP 目录估算超过 `MCP_CATALOG_COMPACT_TOKENS = 8_000` 时进入 Compact；
+- Compact 输出 server 标识、工具名与首行用途（最多 120 字符），省略 `<input_schema>` 与 `<definition_path>`；
+- 引导模型先调用 `GetMcpTools` 获取参数 schema，再调用 `CallMcpTool`；
+- 根运行与小目录保持 Full 渲染；
+- 客户端不一定会设置 `enabled` 标志，阈值判断不依赖它。
+
+### 5.2 投影只保留最新请求上下文
+
+`model/projection.rs` 的 `project_request_context_once()`：
+
+- 模型输入中只保留**最新一条** `request-context:*` 消息；
+- 可选的 `request_context_override` 只替换模型面对的那一份文本（紧凑目录），用于预算与压缩校验；
+- 持久化的消息不被改写，旧目录不会反复进入后续回合；
+- `RunEngine` 在普通投影、压缩替换与预算校验三处统一使用该投影。
+
+---
+
+## 6. 存储
+
+### 6.1 目录原子替换
+
+`Store::replace_bridge_models()`：
+
+- 输入非空；逐条规范化并计算 `model_hash`；重复 hash 拒绝；
+- 单事务内先把 `llm_calls.model_hash` 置空，再清空并重建 `model_configs`，避免外键约束阻塞目录更新；
+- 任何一条非法都会回滚，保留上一份完整目录。
+
+### 6.2 轻量内存库
+
+`Store::connect_lite()` 使用 `sqlite::memory:` + `shared_cache`：
+
+- `min_connections(1)`、无 idle timeout、无 max lifetime，保证进程生命周期内库与 schema 不消失；
+- 不使用 WAL，journal mode 为 memory；
+- 普通模式保持 WAL、`cache_size=-8192`、`mmap_size=64MiB`。
+
+---
+
+## 7. Linux 适配
+
+### 7.1 用户级证书信任判定
+
+`local_app/ca/mod.rs` 在 Linux 上按三级信号判断 CA 是否已受信任：
+
+1. 系统锚点文件内容与当前 CA 一致（兼容已运行 `update-ca-certificates` 的用户）；
+2. `$XDG_CONFIG_HOME/Cursor/argv.json` 或 `~/.config/Cursor/argv.json` 的 `certificate-authority` 指向当前 CA；
+3. `CURSOR_BYOK_DATA_DIR/ca/trusted.json` 中的 SHA-256 指纹与当前 CA 一致（安装器执行 `certutil -A` 成功后写入）。
+
+任一命中即视为已信任，因此 systemd 用户服务不依赖 `XDG_CONFIG_HOME`，也不需要 root。非 Linux 平台保持原有实现。
+
+### 7.2 vendored OpenSSL
+
+`server/Cargo.toml` 增加 `openssl-sys = { version = "0.9", features = ["vendored"] }`：
+
+- 允许在 amd64 容器内交叉编译 arm64；
+- 消除对目标系统 `libssl` 版本的依赖；
+- `Cargo.lock` 补全 `openssl-src`，全新检出可直接 `--locked` 构建（插件构建脚本在 Linux 上仍会先做一次解析，因为上游锁文件本身不含该依赖）。
+
+---
+
+## 8. 测试
+
+新增或调整的测试（均可通过 `cargo test -p cursor-server` 执行）：
+
+| 模块 | 覆盖 |
+|---|---|
+| `api/cursor` | 后台完成结构与 header 兼容路径（由 integration tests 覆盖） |
+| `bin/cursor-magpie-bridge` | 目录校验、选中模型置顶、重复/远程拒绝、原子替换保留旧目录、内存库 schema |
+| `services/analytics` | djb2 与 5 个 gate 的哈希值 |
+| `services/model_catalog` | `LocalCatalogOnly` 不轮询上游、显示配置 wire 字段、合并降级 |
+| `compile/context` | 紧凑渲染省略 schema、阈值边界、367 工具场景 |
+| `compile/insert_messages` | 子代理 id 恢复、缺失拒绝、只有 TaskFinished 占用去重 |
+| `conversation` | 完成通知重试不产生第二次模型请求、活跃流合并、重复完成结束自己的流 |
+| `tools/.../render` | 同步 / 模型意图 / 客户端 background_reason 三种组合 |
+| `model/projection`、`run/compaction` | 只保留最新 request-context、紧凑投影满足预算 |
+| `checkpoint`、`tests/interrupt` | 完成状态回写、`request_context_override` 字段兼容 |
+
+`server/examples/magpie_smoke.rs` 是显式实时冒烟测试：`cargo run --example magpie_smoke -- <proxy-url> <model-hash>`，经本地 TLS 代理走 `BidiAppend` / `RunSSE` → Cursor → Magpie → 模型，并校验回复文本。
+
+---
+
+## 9. 改动边界
+
+- 不修改 Cursor/Grok Build 安装包、登录与账号体系；
+- 不接管 Tab 补全；
+- 不实现 `RunInferenceRunRequest` 本地循环（显式关闭 gate）；
+- 不改变 Magpie 网关的路由与计费；
+- 桌面端、管理 API 与上游发布流程保留在仓库中，但不在本分支的重点维护范围内。

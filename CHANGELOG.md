@@ -1,0 +1,63 @@
+# Changelog
+
+本仓库从引擎 `0.2.23` 开始记录。更早的逐版本变化（插件 0.2.2 → 0.2.64 期间）见
+[插件仓库 CHANGELOG](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/CHANGELOG.md)。
+
+## 0.2.23 — 2026-12-09
+
+首次把 `magpie-agent-cursor-bridge-enhanced` 对底层引擎的全部改动同步到本仓库，基线为
+`leookun/cursor-byok` 归档 HEAD `31e9f5c`。完整说明见 [docs/ENGINE-CHANGES.md](./docs/ENGINE-CHANGES.md)。
+
+### 协议与传输
+
+- `BidiAppend` 同时接受 `data_binary`（Cursor 3.29+ 原始字节）与 hex `data`；解码失败落 `.bin` 原始报文。
+- 移除 `ConversationStateStructure.plan`（tag 7），避免 Cursor 3.27 的非长度分隔 wire type 导致整条请求解码失败。
+- 不含模型的 append 路由到本地 BYOK，兼容 agent-host 心跳与失败重试。
+- Cursor 3.33 后台完成通知：从请求体补全 tool call id；已绑定 parent 的 transport 复用 parent header。
+- 缺失的 `UserMessage.message_id` 由文本摘要生成，保证重试幂等。
+
+### 无头运行
+
+- 新增 `cursor-magpie-bridge` 二进制：本地 TLS 代理 + 后端服务，不写 Cursor 设置与桌面数据库。
+- 连接文件每 2 秒热更新，原子替换模型目录；非法内容保留上一份完整目录。
+- stdout 只输出 `ready` / `catalogue` 事件；stdin 关闭与信号触发优雅退出。
+- `--init-ca` 仅初始化 CA，不修改系统信任；`start_proxy_only` 端口优先复用持久化端口。
+- 轻量模式（`CURSOR_BRIDGE_RUN_MODE=lite`）：SQLite 内存库，不写 `bridge.db`。
+
+### Statsig 与模型目录
+
+- 本地/上游 Statsig bootstrap 显式开启 `long_running_jobs`、`agent_store_sync_client`、`cursor_agent_host`，关闭 `agent_host_local_loop`。
+- 修正 djb2 算法与进制（`hash*31+charCode` 十进制），`hash_used` 返回 `djb2`。
+- 默认 `LocalCatalogOnly`：只发布本地模型并隐藏 Auto；`CURSOR_BRIDGE_OFFICIAL_MODELS=1` 时合并官方目录。
+- 目录合并失败降级本地目录，不再向客户端返回 500。
+- 模型显示名取第一个 ` · ` 段，路由与 `tooltip_data` 不变。
+
+### 后台子代理
+
+- 完成通知进入运行时：活跃流注入、空闲流重放、无父头时按客户端派发的普通 Run 执行。
+- 完成通知批内结构先校验、入队后才去重；`conversation_id + tool_call_id` 5 分钟幂等。
+- 重复完成正常结束自己的 `RunSSE`，不截断原始请求。
+- checkpoint 回写 Success / Error / Aborted、完成时间与 `completion_reason`；子代理 id 可由父 tool call 绑定恢复。
+- `is_background` 取客户端 `background_reason` 与模型 `run_in_background` 的并集；`CURSOR_BRIDGE_SUBAGENT_MODE=sync` 强制同步。
+- 父回合在后台子代理运行时正常结束，2 秒空闲释放 transport；服务端唤醒仅作兜底。
+
+### MCP 与投影
+
+- 子代理 MCP 目录超过 8,000 tokens 时紧凑渲染（去 schema，引导 `GetMcpTools`）。
+- 请求上下文投影只保留最新一份；紧凑文本只替换模型面对副本，不改写持久化消息。
+
+### 存储
+
+- `replace_bridge_models` 单事务原子替换，先解除 `llm_calls.model_hash` 外键引用。
+- 轻量内存库使用 shared-cache，保持常驻连接与 schema。
+
+### Linux
+
+- 证书信任接受系统锚点、Cursor `argv.json` 与安装器写入的 NSS 指纹（`ca/trusted.json`），无需 root。
+- `openssl-sys` 改为 vendored，支持 amd64 容器交叉编译 arm64；补全 `openssl-src` 锁文件。
+
+### 质量
+
+- 对同步代码执行 rustfmt；修复 clippy `needless_update` 与 `cloned_ref_to_slice_refs` 告警。
+- 新增/调整单测覆盖目录校验、Statsig 哈希、模型目录、MCP 紧凑渲染、完成通知去重与投影预算。
+- `cargo check`、`cargo clippy -D warnings` 通过；`cargo test -p cursor-server` 见仓库 CI。
