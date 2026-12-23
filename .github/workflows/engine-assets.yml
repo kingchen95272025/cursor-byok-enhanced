@@ -63,7 +63,10 @@ jobs:
 
   macos:
     name: macOS arm64 + x64
-    runs-on: macos-latest
+    # The macos-latest (arm64) hosted pool is capacity constrained and jobs
+    # are frequently cancelled after queuing; the Intel pool starts promptly
+    # and can cross-compile the arm64 target with the same Xcode SDK.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -75,7 +78,9 @@ jobs:
         run: command -v cmake >/dev/null || brew install cmake
 
       - name: Build macOS arm64
-        run: cargo build --locked --release -p cursor-server --bin cursor-magpie-bridge
+        env:
+          CMAKE_OSX_ARCHITECTURES: arm64
+        run: cargo build --locked --release --target aarch64-apple-darwin -p cursor-server --bin cursor-magpie-bridge
 
       - name: Build macOS x64
         env:
@@ -86,7 +91,7 @@ jobs:
         run: |
           version="${ENGINE_TAG#engine-}"
           mkdir -p dist
-          cp target/release/cursor-magpie-bridge "dist/cursor-magpie-bridge-${version}-darwin-arm64"
+          cp target/aarch64-apple-darwin/release/cursor-magpie-bridge "dist/cursor-magpie-bridge-${version}-darwin-arm64"
           cp target/x86_64-apple-darwin/release/cursor-magpie-bridge \
             "dist/cursor-magpie-bridge-${version}-darwin-x64"
           codesign --force --sign - --timestamp=none "dist/cursor-magpie-bridge-${version}-darwin-arm64"
