@@ -51,6 +51,8 @@ fn model_input() -> ModelConfigInput {
         anthropic_max_tokens: None,
         anthropic_thinking_effort: None,
         thinking_budget_tokens: None,
+        preset_context: None,
+        preset_effort: None,
     }
 }
 

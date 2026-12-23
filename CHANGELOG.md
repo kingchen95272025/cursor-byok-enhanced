@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.58 — 2026-12-23
+
+- **新增（issue #58：模型默认 Context / Effort 预设，跨插件与引擎更新保留用户设置）**：
+  - **目录透传**：`bin/cursor-magpie-bridge.rs` 解析 `effective.json` 的每模型 `preset: {context, effort}` → `ModelConfigInput.preset_context / preset_effort`；`preset` 缺省表示未提供（保留既有），空串表示显式清除，有值表示写入。
+  - **持久化**：新增迁移 `0013_model_presets.sql`，`model_configs` 增加 `preset_context`、`preset_effort` 两列；`store/models.rs` 全链路读写；`replace_bridge_models` 在目录重建时对未携带的 preset 保留 DB 既有值（目录重新生成/旧插件/待机刷新不再重置用户预设），空串清除、有值覆盖。
+  - **默认变体**：`available_model()` 将合法预设（Context ∈ 标准 5 档或等于声明窗口的数值；Effort ∈ low/medium/high/xhigh/max）作为模型默认变体（`is_default_*` 与显示名后缀随之变化），新会话及未手动选择过的客户端按预设 Context 与 Effort 发送；不支持的预设回退到计算默认（Context → 声明窗口/200k，Effort → high）并记录 warn 日志（`model preset is not supported by the current catalogue`，含 model_id / field / preset / fallback）。
+  - **请求回退**：`ModelConfig::configure()` 在请求未携带 context/effort 时回退预设（有效才用）；请求显式参数仍优先，Cursor 模型菜单里手动选择的偏好不会被预设覆盖。
+  - **测试**：`configuration.rs` 预设填充请求缺失参数与请求优先、不支持预设忽略；`model_catalog.rs` 预设成为默认变体、失效回退、自定义数值档位；`store/models.rs` 目录重建保留/清除/覆盖；`bin` catalogue 透传 preset；迁移历史测试更新（0013 + 两列）。`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 291 + bin 14 + 集成测试全部通过）。
+- 版本号升至 0.2.58。
+
 ## 0.2.57 — 2026-12-23
 
 - **修复（issue #59：暂停后编辑已发送消息重新提交报 `turn N is not in the model prompt`）**：

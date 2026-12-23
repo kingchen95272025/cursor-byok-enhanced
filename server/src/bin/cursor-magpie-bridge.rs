@@ -56,6 +56,20 @@ struct BridgeModel {
     // providers stay distinguishable.
     #[serde(default)]
     alias: bool,
+    // Per-model default Context/Effort preset from the bridge console
+    // (`bridge-settings.json` `modelPresets`). Present (even when a field is
+    // empty) so an explicit clear is distinguishable from an older catalogue
+    // that predates presets and must keep the stored preset.
+    #[serde(default)]
+    preset: Option<BridgePreset>,
+}
+
+#[derive(Deserialize)]
+struct BridgePreset {
+    #[serde(default)]
+    context: String,
+    #[serde(default)]
+    effort: String,
 }
 
 /// Default Cursor label for a Magpie model: keep the whole "model · provider"
@@ -136,7 +150,7 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
                 "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
                 "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
                 "context_window_tokens":m.context.filter(|v| *v > 0),
-                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.57"}
+                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.58"}
             });
             if let Some(endpoint) = openai_endpoint {
                 value["openai_endpoint"] = json!(endpoint);
@@ -145,6 +159,12 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
                 // Do not inherit the desktop app's xhigh thinking default: the
                 // bridge must only forward what the Cursor request asked for.
                 value["anthropic_thinking_effort"] = json!("none");
+            }
+            if let Some(preset) = m.preset.as_ref() {
+                // Always send both keys: an empty string tells the engine to
+                // clear the stored preset while an absent `preset` keeps it.
+                value["preset_context"] = json!(preset.context.trim());
+                value["preset_effort"] = json!(preset.effort.trim());
             }
             Ok(serde_json::from_value(value)?)
         })
@@ -207,11 +227,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let argument = std::env::args().nth(1);
     if argument.as_deref() == Some("--version") {
-        println!("0.2.57");
+        println!("0.2.58");
         return Ok(());
     }
     if argument.as_deref() == Some("--help") || argument.is_none() {
-        println!("cursor-magpie-bridge 0.2.57\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
+        println!("cursor-magpie-bridge 0.2.58\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
         return Ok(());
     }
     // A dedicated directory is mandatory: never open the desktop BYOK database.
@@ -395,6 +415,25 @@ mod tests {
         assert_eq!(parsed.inputs[0].base_url, "http://127.0.0.1:3425/v1");
         assert_eq!(parsed.inputs[0].api_key, "test-only");
     }
+    #[test]
+    fn catalogue_passes_model_presets_and_keeps_absent_presets_unset() {
+        let mut c = config();
+        c["models"] = json!([
+            {"id": "p/a", "name": "A", "preset": {"context": "1m", "effort": "medium"}},
+            {"id": "p/b", "name": "B"},
+            {"id": "p/c", "name": "C", "preset": {"context": "", "effort": ""}}
+        ]);
+        let parsed = catalogue(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!(parsed.inputs[0].preset_context.as_deref(), Some("1m"));
+        assert_eq!(parsed.inputs[0].preset_effort.as_deref(), Some("medium"));
+        // Absent preset: the engine preserves whatever the store already has.
+        assert_eq!(parsed.inputs[1].preset_context, None);
+        assert_eq!(parsed.inputs[1].preset_effort, None);
+        // Explicit empty strings mean "clear".
+        assert_eq!(parsed.inputs[2].preset_context.as_deref(), Some(""));
+        assert_eq!(parsed.inputs[2].preset_effort.as_deref(), Some(""));
+    }
+
     #[test]
     fn renaming_display_name_preserves_model_identity() {
         let mut first = config();

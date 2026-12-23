@@ -7,8 +7,20 @@ use sha2::{Digest, Sha256};
 
 use crate::{Error, Result};
 
+use super::parse_token_count;
+
 pub const OPENAI_RESPONSES_ENDPOINT: &str = "/v1/responses";
 pub const OPENAI_CHAT_ENDPOINT: &str = "/v1/chat/completions";
+
+/// Reasoning effort options offered by the bridge model picker. Kept here so
+/// the catalogue (`services::model_catalog`) and preset validation share one
+/// source of truth.
+pub const REASONING_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// Default reasoning effort when neither the request nor a preset selects one.
+pub const DEFAULT_REASONING_EFFORT: &str = "high";
+/// Standard context options offered by the bridge model picker (custom declared
+/// windows add one more numeric option at catalogue time).
+pub const STANDARD_CONTEXT_VALUES: [&str; 5] = ["200k", "356k", "500k", "800k", "1m"];
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum ProviderType {
@@ -120,6 +132,14 @@ pub struct ModelConfigInput {
     #[serde(default)]
     pub anthropic_thinking_effort: Option<String>,
     pub thinking_budget_tokens: Option<u64>,
+    /// Per-model default variant presets edited in the bridge console.
+    /// `None` on the catalogue sync path means "not provided" and keeps the
+    /// stored preset; an empty string clears it explicitly. Unsupported presets
+    /// are kept and fall back at catalogue time with a warning.
+    #[serde(default)]
+    pub preset_context: Option<String>,
+    #[serde(default)]
+    pub preset_effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -148,6 +168,8 @@ pub struct ModelConfig {
     pub anthropic_max_tokens: Option<u64>,
     pub anthropic_thinking_effort: Option<String>,
     pub thinking_budget_tokens: Option<u64>,
+    pub preset_context: Option<String>,
+    pub preset_effort: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -202,18 +224,49 @@ impl ModelConfig {
         }
     }
 
+    /// Whether the current catalogue offers `value` as a context option for
+    /// this model: one of the standard values or the numeric value of the
+    /// declared window.
+    pub fn supports_preset_context(&self, value: &str) -> bool {
+        STANDARD_CONTEXT_VALUES.contains(&value)
+            || self
+                .context_window_tokens
+                .filter(|tokens| *tokens > 0)
+                .is_some_and(|tokens| parse_token_count(value) == Some(tokens))
+    }
+
+    /// Context tokens of a still-supported context preset.
+    pub fn preset_context_tokens(&self) -> Option<u64> {
+        self.preset_context
+            .as_deref()
+            .filter(|value| self.supports_preset_context(value))
+            .and_then(parse_token_count)
+    }
+
+    /// A still-supported reasoning effort preset.
+    pub fn preset_effort_value(&self) -> Option<&str> {
+        self.preset_effort
+            .as_deref()
+            .filter(|value| REASONING_EFFORTS.contains(value))
+    }
+
     pub fn configure(&self, model: &mut super::ModelSpec) {
         model.display_name = Some(self.display_name.clone());
-        // A request-selected context is authoritative.  Use the saved model
-        // value only when Cursor did not send a context parameter.
+        // A request-selected context is authoritative. Use the saved preset
+        // (when still supported) or the declared window only when Cursor did
+        // not send a context parameter.
         if model.context_window_tokens.is_none() {
-            model.context_window_tokens = self.context_window_tokens;
+            model.context_window_tokens =
+                self.preset_context_tokens().or(self.context_window_tokens);
         }
         if model.reasoning.effort.is_none() {
-            model.reasoning.effort = match self.model_type {
-                ModelType::OpenAi => self.reasoning_effort.clone(),
-                ModelType::Anthropic => self.anthropic_thinking_effort.clone(),
-            };
+            model.reasoning.effort =
+                self.preset_effort_value()
+                    .map(str::to_string)
+                    .or_else(|| match self.model_type {
+                        ModelType::OpenAi => self.reasoning_effort.clone(),
+                        ModelType::Anthropic => self.anthropic_thinking_effort.clone(),
+                    });
         }
         model.reasoning.enabled |= model.reasoning.effort.is_some();
     }
@@ -257,6 +310,8 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
     validate_object(&input.anthropic_extra_params, "Anthropic extra params")?;
     validate_headers(&input.custom_headers)?;
 
+    let preset_context = normalize_preset_context(input.preset_context.as_deref());
+    let preset_effort = normalize_preset_effort(input.preset_effort.as_deref());
     let normalized = ModelConfigInput {
         sort_order: input.sort_order.max(0),
         display_name,
@@ -292,6 +347,8 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
         anthropic_max_tokens: positive(input.anthropic_max_tokens, "Anthropic max tokens")?,
         anthropic_thinking_effort,
         thinking_budget_tokens: positive(input.thinking_budget_tokens, "thinking budget")?,
+        preset_context,
+        preset_effort,
     };
     resolve_request_url(
         normalized.model_type,
@@ -438,6 +495,33 @@ fn normalize_openai_endpoint(value: &str) -> Result<String> {
             "unsupported OpenAI endpoint: {value}"
         ))),
     }
+}
+
+/// A context preset is kept verbatim (trimmed, lowercased) even when the
+/// current catalogue does not offer it: the catalogue resolver falls back to
+/// the default and warns, so a model update never silently loses the user's
+/// choice. Numeric values matching a standard option are canonicalised
+/// ("1000000" -> "1m") because the picker only offers the standard spelling.
+fn normalize_preset_context(value: Option<&str>) -> Option<String> {
+    let value = value?.trim().to_ascii_lowercase();
+    if value.is_empty() {
+        return None;
+    }
+    Some(
+        parse_token_count(&value)
+            .and_then(|tokens| {
+                STANDARD_CONTEXT_VALUES
+                    .iter()
+                    .find(|candidate| parse_token_count(candidate) == Some(tokens))
+            })
+            .map(|candidate| (*candidate).to_string())
+            .unwrap_or(value),
+    )
+}
+
+fn normalize_preset_effort(value: Option<&str>) -> Option<String> {
+    let value = value?.trim().to_ascii_lowercase();
+    (!value.is_empty()).then_some(value)
 }
 
 fn normalize_effort(value: Option<&str>, allow_empty: bool) -> Result<Option<String>> {
@@ -694,8 +778,71 @@ mod tests {
             anthropic_max_tokens: input.anthropic_max_tokens,
             anthropic_thinking_effort: input.anthropic_thinking_effort.clone(),
             thinking_budget_tokens: input.thinking_budget_tokens,
+            preset_context: input.preset_context.clone(),
+            preset_effort: input.preset_effort.clone(),
             created_at_ms: 0,
             updated_at_ms: 0,
         }
+    }
+
+    fn preset_config(context: Option<&str>, effort: Option<&str>) -> ModelConfig {
+        let mut value = json!({
+            "display_name": "Probe",
+            "type": "openai",
+            "base_url": "http://127.0.0.1:3425/v1",
+            "api_key": "test-only",
+            "tooltip_data": "Magpie / probe",
+            "model_id": "probe/model",
+            "context_window_tokens": 1_000_000,
+        });
+        if let Some(context) = context {
+            value["preset_context"] = json!(context);
+        }
+        if let Some(effort) = effort {
+            value["preset_effort"] = json!(effort);
+        }
+        let input: ModelConfigInput = serde_json::from_value(value).expect("valid model input");
+        config_from(&normalize_model_input(&input).unwrap())
+    }
+
+    #[test]
+    fn presets_fill_missing_request_parameters_but_the_request_wins() {
+        // The console writes "200K"/"Medium"; normalization canonicalises the
+        // stored preset spelling.
+        let preset = preset_config(Some("200K"), Some("Medium"));
+        assert_eq!(preset.preset_context.as_deref(), Some("200k"));
+        assert_eq!(preset.preset_effort.as_deref(), Some("medium"));
+        let mut spec = ModelSpec::new("probe/model");
+        preset.configure(&mut spec);
+        assert_eq!(spec.context_window_tokens, Some(200_000));
+        assert_eq!(spec.reasoning.effort.as_deref(), Some("medium"));
+        assert!(spec.reasoning.enabled);
+
+        // An explicit Cursor parameter always wins over the console preset.
+        let mut requested = ModelSpec::new("probe/model");
+        requested.context_window_tokens = Some(500_000);
+        requested.reasoning.effort = Some("max".into());
+        preset.configure(&mut requested);
+        assert_eq!(requested.context_window_tokens, Some(500_000));
+        assert_eq!(requested.reasoning.effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn unsupported_presets_are_ignored_by_configure() {
+        let stale = preset_config(Some("128000"), Some("turbo"));
+        let mut spec = ModelSpec::new("probe/model");
+        stale.configure(&mut spec);
+        // 128000 no longer matches the declared 1M window: fall back to it.
+        assert_eq!(spec.context_window_tokens, Some(1_000_000));
+        assert_eq!(spec.reasoning.effort, None);
+        assert!(!spec.reasoning.enabled);
+
+        // A numeric preset equal to the declared window canonicalises and works.
+        let numeric = preset_config(Some("1000000"), Some("low"));
+        assert_eq!(numeric.preset_context.as_deref(), Some("1m"));
+        let mut spec = ModelSpec::new("probe/model");
+        numeric.configure(&mut spec);
+        assert_eq!(spec.context_window_tokens, Some(1_000_000));
+        assert_eq!(spec.reasoning.effort.as_deref(), Some("low"));
     }
 }

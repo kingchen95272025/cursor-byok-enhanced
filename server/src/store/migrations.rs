@@ -467,12 +467,20 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
+            let preset_columns: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pragma_table_info('model_configs')
+                 WHERE name IN ('preset_context', 'preset_effort')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
 
             assert_eq!(checksum_after, checksum_before);
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
             assert_eq!(checkpoint_table_exists, 1);
             assert_eq!(argument_error_column_exists, 1);
             assert_eq!(model_aliases_table_exists, 1);
+            assert_eq!(preset_columns, 2);
         }
     }
 

@@ -18,7 +18,10 @@ use prost::Message;
 use crate::{
     api::cursor::proxy::{self, CursorProxy},
     cursor::{protocol::proto::agent::v1 as agent, transport::TransportRegistry},
-    model::{format_token_count, parse_token_count, ModelConfig},
+    model::{
+        format_token_count, parse_token_count, ModelConfig, DEFAULT_REASONING_EFFORT,
+        REASONING_EFFORTS, STANDARD_CONTEXT_VALUES,
+    },
     plugin::PluginModelDescriptor,
     Error, Result,
 };
@@ -274,18 +277,18 @@ struct DefaultModelNudgeDataResponse {
 const CLI_LOCAL_MODEL_API_KEY: &str = "cursor-byok-local";
 
 const CONTEXTS: [(&str, &str); 5] = [
-    ("200k", "200K"),
-    ("356k", "356K"),
-    ("500k", "500K"),
-    ("800k", "800K"),
-    ("1m", "1M"),
+    (STANDARD_CONTEXT_VALUES[0], "200K"),
+    (STANDARD_CONTEXT_VALUES[1], "356K"),
+    (STANDARD_CONTEXT_VALUES[2], "500K"),
+    (STANDARD_CONTEXT_VALUES[3], "800K"),
+    (STANDARD_CONTEXT_VALUES[4], "1M"),
 ];
 const EFFORTS: [(&str, &str); 5] = [
-    ("low", "Low"),
-    ("medium", "Medium"),
-    ("high", "High"),
-    ("xhigh", "Extra High"),
-    ("max", "Max"),
+    (REASONING_EFFORTS[0], "Low"),
+    (REASONING_EFFORTS[1], "Medium"),
+    (REASONING_EFFORTS[2], "High"),
+    (REASONING_EFFORTS[3], "Extra High"),
+    (REASONING_EFFORTS[4], "Max"),
 ];
 const DEFAULT_CONTEXT: &str = "200k";
 
@@ -935,7 +938,39 @@ fn unary_payload(body: &Bytes) -> Result<(bool, Bytes)> {
 
 fn available_model(model: &ModelConfig, aliases: &[String]) -> AvailableModel {
     let contexts = context_options(model.context_window_tokens);
-    let default_context = default_context_value(model.context_window_tokens);
+    let declared_default_context = default_context_value(model.context_window_tokens);
+    // Console presets pick the default variant. A preset the current catalogue
+    // no longer offers (for example a numeric context whose declared window
+    // changed after an update) falls back to the computed default with a
+    // warning instead of failing or silently keeping a dead option.
+    let default_context = match model.preset_context.as_deref() {
+        Some(value) if contexts.iter().any(|(candidate, _)| candidate == value) => value.to_owned(),
+        Some(value) => {
+            tracing::warn!(
+                model_id = %model.model_id,
+                field = "context",
+                preset = %value,
+                fallback = %declared_default_context,
+                "model preset is not supported by the current catalogue; using the default"
+            );
+            declared_default_context
+        }
+        None => declared_default_context,
+    };
+    let default_effort = match model.preset_effort.as_deref() {
+        Some(value) if EFFORTS.iter().any(|(candidate, _)| *candidate == value) => value,
+        Some(value) => {
+            tracing::warn!(
+                model_id = %model.model_id,
+                field = "effort",
+                preset = %value,
+                fallback = DEFAULT_REASONING_EFFORT,
+                "model preset is not supported by the current catalogue; using the default"
+            );
+            DEFAULT_REASONING_EFFORT
+        }
+        None => DEFAULT_REASONING_EFFORT,
+    };
     let tooltip = model_tooltip(model);
     let variants = model_variants(
         &model.model_hash,
@@ -944,6 +979,7 @@ fn available_model(model: &ModelConfig, aliases: &[String]) -> AvailableModel {
         &contexts,
         true,
         &default_context,
+        default_effort,
     );
     let legacy_slugs = variants
         .iter()
@@ -1073,6 +1109,7 @@ fn model_variants(
     contexts: &[(String, String)],
     thinking: bool,
     default_context: &str,
+    default_effort: &str,
 ) -> Vec<ModelVariant> {
     // 非思考模型没有 Effort 轴,变体网格只剩 Context × Fast。
     let efforts: &[Option<(&str, &str)>] = if thinking {
@@ -1098,6 +1135,7 @@ fn model_variants(
                     *effort,
                     fast,
                     default_context,
+                    default_effort,
                 ));
             }
         }
@@ -1105,6 +1143,7 @@ fn model_variants(
     variants
 }
 
+#[allow(clippy::too_many_arguments)]
 fn model_variant(
     name: &str,
     display_name: &str,
@@ -1113,6 +1152,7 @@ fn model_variant(
     effort: Option<(&str, &str)>,
     fast: bool,
     default_context: &str,
+    default_effort: &str,
 ) -> ModelVariant {
     let (context, context_name) = context;
     let mut suffix = Vec::with_capacity(3);
@@ -1133,8 +1173,9 @@ fn model_variant(
             "{display_name} <span style=\"color: var(--cursor-text-tertiary);\">{suffix}</span>"
         )
     };
-    let is_default =
-        context == default_context && !fast && effort.is_none_or(|(effort, _)| effort == "high");
+    let is_default = context == default_context
+        && !fast
+        && effort.is_none_or(|(effort, _)| effort == default_effort);
     let mut parameter_values = vec![ModelParameterValue {
         id: "context".into(),
         value: context.into(),
@@ -1192,6 +1233,7 @@ fn available_plugin_model(model: &PluginModelDescriptor) -> AvailableModel {
         &contexts,
         true,
         DEFAULT_CONTEXT,
+        DEFAULT_REASONING_EFFORT,
     );
     let legacy_slugs = variants
         .iter()
@@ -1295,6 +1337,8 @@ mod tests {
             anthropic_max_tokens: None,
             anthropic_thinking_effort: None,
             thinking_budget_tokens: None,
+            preset_context: None,
+            preset_effort: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         }
@@ -1897,5 +1941,76 @@ mod tests {
         let mut corrupted = encoded.clone();
         corrupted[5] = 2;
         assert!(decode_cached_catalogue(&corrupted).is_none());
+    }
+
+    #[test]
+    fn console_presets_become_the_default_variant_with_supported_fallback() {
+        let declared = ModelConfig {
+            context_window_tokens: Some(1_000_000),
+            preset_context: Some("200k".into()),
+            preset_effort: Some("medium".into()),
+            ..model()
+        };
+        let available = available_model(&declared, &[]);
+        let defaults = available
+            .variants
+            .iter()
+            .filter(|variant| variant.is_default_max_config == Some(true))
+            .collect::<Vec<_>>();
+        assert_eq!(defaults.len(), 1);
+        let default = defaults[0];
+        assert_eq!(variant_value(default, "context"), Some("200k"));
+        assert_eq!(variant_value(default, "reasoning"), Some("medium"));
+        assert_eq!(variant_value(default, "fast"), Some("false"));
+        assert_eq!(default.is_default_non_max_config, Some(true));
+        assert_eq!(
+            default.variant_string_representation.as_deref(),
+            Some("local-model-hash[context=200k,reasoning=medium,fast=false]")
+        );
+        // The computed default (declared window + high) is no longer preferred.
+        let computed = available
+            .variants
+            .iter()
+            .find(|variant| {
+                variant_value(variant, "context") == Some("1m")
+                    && variant_value(variant, "reasoning") == Some("high")
+                    && variant_value(variant, "fast") == Some("false")
+            })
+            .expect("computed default variant stays selectable");
+        assert_eq!(computed.is_default_max_config, None);
+        assert_eq!(computed.is_default_non_max_config, None);
+
+        // A preset the catalogue no longer offers falls back to the computed
+        // default instead of producing a dead default variant.
+        let stale = ModelConfig {
+            context_window_tokens: Some(1_000_000),
+            preset_context: Some("128000".into()),
+            preset_effort: Some("turbo".into()),
+            ..model()
+        };
+        let available = available_model(&stale, &[]);
+        let default = available
+            .variants
+            .iter()
+            .find(|variant| variant.is_default_max_config == Some(true))
+            .expect("fallback default variant");
+        assert_eq!(variant_value(default, "context"), Some("1m"));
+        assert_eq!(variant_value(default, "reasoning"), Some("high"));
+
+        // A custom declared window makes its numeric value a supported preset.
+        let numeric = ModelConfig {
+            context_window_tokens: Some(128_000),
+            preset_context: Some("128000".into()),
+            preset_effort: None,
+            ..model()
+        };
+        let available = available_model(&numeric, &[]);
+        let default = available
+            .variants
+            .iter()
+            .find(|variant| variant.is_default_max_config == Some(true))
+            .expect("numeric preset default variant");
+        assert_eq!(variant_value(default, "context"), Some("128000"));
+        assert_eq!(variant_value(default, "reasoning"), Some("high"));
     }
 }

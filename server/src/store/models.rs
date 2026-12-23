@@ -22,7 +22,7 @@ const MODEL_COLUMNS: &str = r#"
     openai_extra_params_json, custom_headers_enabled, custom_headers_json,
     anthropic_extra_params_enabled, anthropic_extra_params_json, context_window_tokens,
     max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort,
-    thinking_budget_tokens, created_at_ms, updated_at_ms
+    thinking_budget_tokens, preset_context, preset_effort, created_at_ms, updated_at_ms
 "#;
 
 impl Store {
@@ -37,12 +37,17 @@ impl Store {
         let mut hashes = HashSet::new();
         let mut normalized = Vec::new();
         for input in inputs {
+            // Remember whether the caller provided presets at all: an absent
+            // preset on the catalogue sync path keeps the stored one, while an
+            // explicit empty string clears it.
+            let preset_context_provided = input.preset_context.is_some();
+            let preset_effort_provided = input.preset_effort.is_some();
             let input = normalize_model_input(input)?;
             let hash = model_hash(&input)?;
             if !hashes.insert(hash.clone()) {
                 return Err(Error::Config("duplicate bridge model".into()));
             }
-            normalized.push((hash, input));
+            normalized.push((hash, input, preset_context_provided, preset_effort_provided));
         }
         let _write = self.writes.lock().await;
         let mut transaction = self.pool.begin().await?;
@@ -64,8 +69,16 @@ impl Store {
                 .push(row.try_get("alias_hash")?);
         }
         let mut carried_aliases: HashMap<String, HashSet<String>> = HashMap::new();
+        // Presets survive catalogue regeneration: a rebuild from effective.json
+        // without presets (older plugin, standby refresh) keeps the stored
+        // values instead of resetting the user's choice to the computed default.
+        let mut carried_presets: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
         for model in &existing {
-            let bucket = carried_aliases.entry(model.route_hash()?).or_default();
+            let route_hash = model.route_hash()?;
+            carried_presets
+                .entry(route_hash.clone())
+                .or_insert((model.preset_context.clone(), model.preset_effort.clone()));
+            let bucket = carried_aliases.entry(route_hash).or_default();
             bucket.insert(model.model_hash.clone());
             if let Some(aliases) = existing_aliases.get(&model.model_hash) {
                 bucket.extend(aliases.iter().cloned());
@@ -82,7 +95,15 @@ impl Store {
             .execute(&mut *transaction)
             .await?;
         let now = now_ms();
-        for (hash, input) in normalized {
+        for (hash, mut input, preset_context_provided, preset_effort_provided) in normalized {
+            if let Some((context, effort)) = carried_presets.get(&hash) {
+                if !preset_context_provided {
+                    input.preset_context = context.clone();
+                }
+                if !preset_effort_provided {
+                    input.preset_effort = effort.clone();
+                }
+            }
             let mut aliases = carried_aliases.remove(&hash).unwrap_or_default();
             aliases.insert(legacy_model_hash(&input)?);
             aliases.remove(&hash);
@@ -266,7 +287,8 @@ impl Store {
                 custom_headers_enabled = ?, custom_headers_json = ?,
                 anthropic_extra_params_enabled = ?, anthropic_extra_params_json = ?,
                 context_window_tokens = ?, max_completion_tokens = ?, anthropic_max_tokens = ?,
-                anthropic_thinking_effort = ?, thinking_budget_tokens = ?, updated_at_ms = ?
+                anthropic_thinking_effort = ?, thinking_budget_tokens = ?,
+                preset_context = ?, preset_effort = ?, updated_at_ms = ?
             WHERE model_hash = ?"#,
         )
         .bind(&next_hash)
@@ -292,6 +314,8 @@ impl Store {
         .bind(input.anthropic_max_tokens.map(to_i64).transpose()?)
         .bind(&input.anthropic_thinking_effort)
         .bind(input.thinking_budget_tokens.map(to_i64).transpose()?)
+        .bind(&input.preset_context)
+        .bind(&input.preset_effort)
         .bind(now)
         .bind(current_hash)
         .execute(&mut *transaction)
@@ -389,8 +413,8 @@ async fn insert_model_with_conflict(
             openai_extra_params_json, custom_headers_enabled, custom_headers_json,
             anthropic_extra_params_enabled, anthropic_extra_params_json, context_window_tokens,
             max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort,
-            thinking_budget_tokens, created_at_ms, updated_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+            thinking_budget_tokens, preset_context, preset_effort, created_at_ms, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
     );
     if ignore_existing {
         statement.push_str(" ON CONFLICT(model_hash) DO NOTHING");
@@ -419,6 +443,8 @@ async fn insert_model_with_conflict(
         .bind(input.anthropic_max_tokens.map(to_i64).transpose()?)
         .bind(&input.anthropic_thinking_effort)
         .bind(input.thinking_budget_tokens.map(to_i64).transpose()?)
+        .bind(&input.preset_context)
+        .bind(&input.preset_effort)
         .bind(now)
         .bind(now)
         .execute(&mut **transaction)
@@ -459,6 +485,8 @@ fn model_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ModelConfig> {
         anthropic_max_tokens: optional_u64(&row, "anthropic_max_tokens")?,
         anthropic_thinking_effort: row.try_get("anthropic_thinking_effort")?,
         thinking_budget_tokens: optional_u64(&row, "thinking_budget_tokens")?,
+        preset_context: row.try_get("preset_context")?,
+        preset_effort: row.try_get("preset_effort")?,
         created_at_ms: row.try_get("created_at_ms")?,
         updated_at_ms: row.try_get("updated_at_ms")?,
     })
@@ -504,6 +532,8 @@ mod tests {
             anthropic_max_tokens: None,
             anthropic_thinking_effort: None,
             thinking_budget_tokens: None,
+            preset_context: None,
+            preset_effort: None,
         }
     }
 
@@ -615,5 +645,52 @@ mod tests {
         let resolved = store.model(&legacy).await.unwrap().unwrap();
         assert_eq!(resolved.model_hash, current);
         assert_eq!(resolved.display_name, "Beta");
+    }
+
+    #[tokio::test]
+    async fn bridge_catalogue_refresh_preserves_and_clears_model_presets() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+
+        let mut preset = model_input(None);
+        preset.preset_context = Some("1m".into());
+        preset.preset_effort = Some("Medium".into());
+        store.replace_bridge_models(&[preset]).await.unwrap();
+        let stored = store.models().await.unwrap();
+        assert_eq!(stored[0].preset_context.as_deref(), Some("1m"));
+        assert_eq!(stored[0].preset_effort.as_deref(), Some("medium"));
+
+        // A catalogue rebuild without presets (older plugin / standby refresh)
+        // keeps the stored preset instead of resetting it to the default.
+        store
+            .replace_bridge_models(&[model_input(None)])
+            .await
+            .unwrap();
+        let stored = store.models().await.unwrap();
+        assert_eq!(stored[0].preset_context.as_deref(), Some("1m"));
+        assert_eq!(stored[0].preset_effort.as_deref(), Some("medium"));
+
+        // Explicit empty strings clear the preset.
+        let mut cleared = model_input(None);
+        cleared.preset_context = Some(String::new());
+        cleared.preset_effort = Some(String::new());
+        store.replace_bridge_models(&[cleared]).await.unwrap();
+        let stored = store.models().await.unwrap();
+        assert_eq!(stored[0].preset_context, None);
+        assert_eq!(stored[0].preset_effort, None);
+
+        // Explicit values replace the previous preset.
+        let mut updated = model_input(None);
+        updated.preset_context = Some("200k".into());
+        updated.preset_effort = Some("high".into());
+        store.replace_bridge_models(&[updated]).await.unwrap();
+        let stored = store.models().await.unwrap();
+        assert_eq!(stored[0].preset_context.as_deref(), Some("200k"));
+        assert_eq!(stored[0].preset_effort.as_deref(), Some("high"));
     }
 }

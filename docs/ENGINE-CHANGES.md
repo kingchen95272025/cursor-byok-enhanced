@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.57**，对应插件 `0.3.17`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.58**，对应插件 `0.3.18`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -17,6 +17,7 @@
 | 子代理完成 | header 兼容、结构校验、5 分钟去重、活跃流注入 / 重放 / 唤醒、跨 transport 转发与上下文注入重定向、状态回写 | `cursor/compile/*`、`cursor/conversation/*`、`cursor/checkpoint/*` |
 | MCP 大目录 | 根运行与子代理超过 8,000 tokens 时紧凑渲染（缺 `GetMcpTools` 的 mode 自动补工具定义）；规则去重；投影只保留最新 request-context | `cursor/compile/context.rs`、`cursor/compile/run.rs`、`cursor/prompting/compiler.rs`、`model/projection.rs`、`run/engine.rs` |
 | 模型上下文档位 | 默认 Context 档位跟随模型声明的上下文窗口（1M → `1m`，自定义窗口用数值）；规则内容重复去重 | `cursor/services/model_catalog.rs`、`cursor/compile/context.rs` |
+| 模型预设 | 控制台按模型的默认 Context / Effort 预设（`model_configs.preset_*`）；预设变体记为默认，失效回退告警，目录重建保留 | `model/configuration.rs`、`cursor/services/model_catalog.rs`、`store/models.rs`、`migrations/0013_model_presets.sql`、`bin/cursor-magpie-bridge.rs` |
 | 根消息编码 | 根消息 JSON 固定 `role` 首位（匹配客户端 `{"role":"user"`/`{"role":"tool"` 前缀）；旧根 Blob 按摘要比对重编码迁移 | `checkpoint/messages/encode.rs`、`checkpoint/roots.rs` |
 | 存储 | 目录原子替换；轻量内存库；端口持久化；Read 图片 Blob 同步与 Step 引用边 | `store/models.rs`、`store/sqlite.rs`、`conversation/output.rs`、`checkpoint/turns.rs` |
 | Linux | 用户级证书信任判定；vendored OpenSSL | `local_app/ca/mod.rs`、`server/Cargo.toml`、`Cargo.lock` |
@@ -199,7 +200,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.57
+  --version          → 输出 0.2.58
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -219,7 +220,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.57`。
+- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.58`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -611,3 +612,10 @@ is_background =
 - **修复**：`encode.rs` 新增 `#[derive(Serialize)] struct WireMessage { role, content, id, providerOptions }`，`stable_messages` / `staged_tool_round` / `staged_final` 直接序列化该结构，字段顺序固定为 `role → content → id → providerOptions`；不启用全局 `serde_json/preserve_order`，避免既有 `bridge.db` 中 `payload_json` 键序变化触发 `put_message_tx` 的“同 id 不同内容”错误。
 - **旧会话迁移**：`roots.rs::project_roots` 以 `BlobId::digest(wire_message)` 与既有根 id 比对，一致则复用、不一致（旧键序或 system prompt 变化）则重新 `persist` 并经 `SetBlobArgs` 下发；保留“stable history 不可缩短 / 本运行生成根不可变化”校验。升级后旧会话发送下一条消息时一次性迁移全部根 Blob；仅打开旧会话直接点编辑（不触发新 run）仍会失败一次，属客户端本地状态限制。
 - **验证**：`messages/tests.rs` 新增 `root_messages_encode_role_first_and_match_client_history_edit`（system/user/assistant/tool 前缀与客户端 `<user_query>` needle 匹配）；`tests/root_encoding.rs` 新增两项集成测试（settled checkpoint 根 Blob 均以 `{"role":"` 开头；旧序根 Blob 在下一条消息后全部重编码、重新下发且保留原用户消息）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿。
+
+### 4.19 模型默认 Context / Effort 预设（issue #58，0.2.58）
+
+- **需求**：模型 Context 档位与思考程度（Effort）需要按模型持久化的默认预设；插件/引擎更新、重启桥接后保留，不被模型目录重新生成的默认值覆盖；更新后不再支持的档位回退默认并给出提示。
+- **机制**：控制台「模型显示名」卡片新增 Context 预设 / Effort 预设两列，保存到 `bridge-settings.json` 的 `modelPresets`；`applyModelPreferences` 为每个模型附加 `preset: {context, effort}`（空串表示显式清除）写入 `effective.json`。引擎 `BridgeModel` 解析 `preset` → `ModelConfigInput.preset_context/preset_effort`；迁移 `0013_model_presets.sql` 给 `model_configs` 增加两列；`replace_bridge_models` 对输入缺省的 preset 保留 DB 既有值（目录重建/旧插件/待机刷新不重置），空串清除、有值写入。
+- **默认变体与回退**：`available_model()` 中合法预设（Context ∈ 标准 5 档或等于声明窗口数值；Effort ∈ 5 档）成为默认变体（`is_default_max_config` / `is_default_non_max_config` 与显示名后缀随之变化），新会话与未手动选择的客户端按预设发送；不支持的预设回退计算默认（Context → 声明窗口/200k，Effort → high）并 `warn` 告警（`model preset is not supported by the current catalogue`，字段 model_id/field/preset/fallback）。`ModelConfig::configure()` 请求未传 context/effort 时回退有效预设；请求显式参数仍优先（Cursor 客户端按模型哈希保存的手动偏好不被预设覆盖）。
+- **验证**：`configuration.rs` / `model_catalog.rs` / `store/models.rs` / `bin` 新增单测；迁移历史测试覆盖 0013；`cargo test --locked -p cursor-server` 全绿（lib 291 + bin 14）；真机（Grok Build 3.36.4）验证控制台设置 Fable=200K/Medium 后新会话默认变体显示 Fable Medium 且请求 `effort="medium" context=200000`，Opus 手动偏好 200K/Medium 优先于控制台预设 1m/High，重启引擎保留预设，预设改为不支持的 128000 后引擎告警并回退 `context=1m`、控制台行内显示提示。
