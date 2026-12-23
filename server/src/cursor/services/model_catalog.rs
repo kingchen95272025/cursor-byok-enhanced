@@ -971,6 +971,21 @@ fn available_model(model: &ModelConfig, aliases: &[String]) -> AvailableModel {
         }
         None => DEFAULT_REASONING_EFFORT,
     };
+    let default_fast = match model.preset_fast.as_deref() {
+        Some("true") => true,
+        Some("false") => false,
+        Some(value) => {
+            tracing::warn!(
+                model_id = %model.model_id,
+                field = "fast",
+                preset = %value,
+                fallback = false,
+                "model preset is not supported by the current catalogue; using the default"
+            );
+            false
+        }
+        None => false,
+    };
     let tooltip = model_tooltip(model);
     let variants = model_variants(
         &model.model_hash,
@@ -980,6 +995,7 @@ fn available_model(model: &ModelConfig, aliases: &[String]) -> AvailableModel {
         true,
         &default_context,
         default_effort,
+        default_fast,
     );
     let legacy_slugs = variants
         .iter()
@@ -1102,6 +1118,7 @@ fn model_parameters(
     parameters
 }
 
+#[allow(clippy::too_many_arguments)]
 fn model_variants(
     name: &str,
     display_name: &str,
@@ -1110,6 +1127,7 @@ fn model_variants(
     thinking: bool,
     default_context: &str,
     default_effort: &str,
+    default_fast: bool,
 ) -> Vec<ModelVariant> {
     // 非思考模型没有 Effort 轴,变体网格只剩 Context × Fast。
     let efforts: &[Option<(&str, &str)>] = if thinking {
@@ -1136,6 +1154,7 @@ fn model_variants(
                     fast,
                     default_context,
                     default_effort,
+                    default_fast,
                 ));
             }
         }
@@ -1153,6 +1172,7 @@ fn model_variant(
     fast: bool,
     default_context: &str,
     default_effort: &str,
+    default_fast: bool,
 ) -> ModelVariant {
     let (context, context_name) = context;
     let mut suffix = Vec::with_capacity(3);
@@ -1174,7 +1194,7 @@ fn model_variant(
         )
     };
     let is_default = context == default_context
-        && !fast
+        && fast == default_fast
         && effort.is_none_or(|(effort, _)| effort == default_effort);
     let mut parameter_values = vec![ModelParameterValue {
         id: "context".into(),
@@ -1234,6 +1254,7 @@ fn available_plugin_model(model: &PluginModelDescriptor) -> AvailableModel {
         true,
         DEFAULT_CONTEXT,
         DEFAULT_REASONING_EFFORT,
+        false,
     );
     let legacy_slugs = variants
         .iter()
@@ -1339,6 +1360,7 @@ mod tests {
             thinking_budget_tokens: None,
             preset_context: None,
             preset_effort: None,
+            preset_fast: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         }
@@ -2002,6 +2024,7 @@ mod tests {
             context_window_tokens: Some(128_000),
             preset_context: Some("128000".into()),
             preset_effort: None,
+            preset_fast: Some("true".into()),
             ..model()
         };
         let available = available_model(&numeric, &[]);
@@ -2012,5 +2035,35 @@ mod tests {
             .expect("numeric preset default variant");
         assert_eq!(variant_value(default, "context"), Some("128000"));
         assert_eq!(variant_value(default, "reasoning"), Some("high"));
+        assert_eq!(variant_value(default, "fast"), Some("true"));
+        assert_eq!(
+            default.variant_string_representation.as_deref(),
+            Some("local-model-hash[context=128000,reasoning=high,fast=true]")
+        );
+        // The non-fast variant of the same combination is no longer preferred.
+        let non_fast = available
+            .variants
+            .iter()
+            .find(|variant| {
+                variant_value(variant, "context") == Some("128000")
+                    && variant_value(variant, "reasoning") == Some("high")
+                    && variant_value(variant, "fast") == Some("false")
+            })
+            .expect("non-fast variant stays selectable");
+        assert_eq!(non_fast.is_default_max_config, None);
+
+        // Unsupported Fast presets fall back to the standard latency.
+        let stale_fast = ModelConfig {
+            context_window_tokens: Some(1_000_000),
+            preset_fast: Some("maybe".into()),
+            ..model()
+        };
+        let available = available_model(&stale_fast, &[]);
+        let default = available
+            .variants
+            .iter()
+            .find(|variant| variant.is_default_max_config == Some(true))
+            .expect("fallback fast default variant");
+        assert_eq!(variant_value(default, "fast"), Some("false"));
     }
 }

@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.61**，对应插件 `0.3.21`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.62**，对应插件 `0.3.22`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -17,7 +17,7 @@
 | 子代理完成 | header 兼容、结构校验、5 分钟去重、活跃流注入 / 重放 / 唤醒、跨 transport 转发与上下文注入重定向、状态回写 | `cursor/compile/*`、`cursor/conversation/*`、`cursor/checkpoint/*` |
 | MCP 大目录 | 根运行与子代理超过 8,000 tokens 时紧凑渲染（缺 `GetMcpTools` 的 mode 自动补工具定义）；规则去重；投影只保留最新 request-context | `cursor/compile/context.rs`、`cursor/compile/run.rs`、`cursor/prompting/compiler.rs`、`model/projection.rs`、`run/engine.rs` |
 | 模型上下文档位 | 默认 Context 档位跟随模型声明的上下文窗口（1M → `1m`，自定义窗口用数值）；规则内容重复去重 | `cursor/services/model_catalog.rs`、`cursor/compile/context.rs` |
-| 模型预设 | 控制台按模型的默认 Context / Effort 预设（`model_configs.preset_*`）；预设变体记为默认，失效回退告警，目录重建保留 | `model/configuration.rs`、`cursor/services/model_catalog.rs`、`store/models.rs`、`migrations/0013_model_presets.sql`、`bin/cursor-magpie-bridge.rs` |
+| 模型预设 | 控制台按模型的默认 Context / Effort / Fast 预设（`model_configs.preset_*`）；预设变体记为默认，失效回退告警，目录重建保留；请求显式 fast 参数优先 | `model/configuration.rs`、`cursor/compile/model.rs`、`cursor/services/model_catalog.rs`、`store/models.rs`、`migrations/0013_model_presets.sql`、`migrations/0014_model_preset_fast.sql`、`bin/cursor-magpie-bridge.rs` |
 | 根消息编码 | 根消息 JSON 固定 `role` 首位（匹配客户端 `{"role":"user"`/`{"role":"tool"` 前缀）；旧根 Blob 按摘要比对重编码迁移 | `checkpoint/messages/encode.rs`、`checkpoint/roots.rs` |
 | 编辑锚点 | 每轮 `UserMessage` 写入 `conversation_state_blob_id`（本轮开始前 state Blob，`SetBlobArgs` 下发）；复用 turn 缺锚点时 warn 自检；缺失历史 Blob 的引用边跳过 | `checkpoint/turns.rs`、`store/cas.rs` |
 | 存储 | 目录原子替换；轻量内存库；端口持久化；Read 图片 Blob 同步与 Step 引用边 | `store/models.rs`、`store/sqlite.rs`、`conversation/output.rs`、`checkpoint/turns.rs` |
@@ -201,7 +201,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.61
+  --version          → 输出 0.2.62
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -221,7 +221,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.61`。
+- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.62`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -648,3 +648,12 @@ is_background =
 - **修复（`store/cas.rs`）**：`Store::put_blob` 在事务内按 child 是否存在于本地 `blobs` 分组，只为存在的 child 写 `blob_edges`；缺失 child 的边跳过并输出聚合 `warn`（`parent_blob_id`、`skipped_edges`、`fields`、`first_child_blob_id`）。缺失历史 Blob 不主动回拉：checkpoint 只回传 ID 列表，引擎后续需要字节的路径（`hydrate_messages` 的 `get_with_retry`、`ensure_turn` 的 `sync.get`）已有按需 GET + SHA-256 校验 + 本地缓存。`put_blob_tx` 的 `blobs` / `blob_edges` 写入错误包装为 `Error::Store`，文案带表名与 `parent_blob_id` / `child_blob_id` / `field_name`。
 - **边界**：不改变发给客户端的 checkpoint 内容（turns / roots / anchor state ID 原样保留）；只影响本地 `blob_edges` 辅助表（清理防误删用，缺失 child 本地本无数据）。
 - **验证**：`store::cas` 单测 2 项 + `tests/root_encoding.rs::history_resume_with_missing_local_turn_blob_publishes_checkpoint`；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿。
+
+### 4.23 Fast 默认预设（0.2.62）
+
+- **背景**：控制台「模型」卡片的 Fast 预设需要引擎将所选值作为模型默认变体的 Fast 开关，同时保留 Cursor 模型菜单里手动选择 Fast / 非 Fast 的客户端偏好。
+- **目录**：`bin/cursor-magpie-bridge.rs` 解析 `effective.json` 的 `preset.fast`（缺失=保留已存值兼容旧插件，空串=清除，`"true"`/`"false"`=写入）；`model/configuration.rs` 的 `ModelConfigInput/ModelConfig` 增加 `preset_fast`，规范化为 `"true"`/`"false"`（兼容 `on`/`off`/`1`/`0`）。
+- **默认变体（`cursor/services/model_catalog.rs`）**：合法 `preset_fast` 参与 `is_default_max_config` / `is_default_non_max_config` 判定（`fast == default_fast`）；非法值 warn 并回退 `false`。
+- **请求解析（`cursor/compile/model.rs`、`model/configuration.rs`）**：`ModelSpec` 增加 `latency_explicit`，Cursor 请求显式携带 `fast` 参数（含 `fast=false`）时不被预设覆盖；未携带时 `ModelConfig::configure()` 才应用 `preset_fast`。
+- **存储（`store/models.rs`、`migrations/0014_model_preset_fast.sql`）**：`model_configs` 增加 `preset_fast` 列；`replace_bridge_models` 目录重建时保留未携带的既有 Fast 预设、空串清除、有值写入。
+- **验证**：`model_catalog` 默认变体与非法值回退用例、`configuration` 预设填充/请求优先用例、`compile/model.rs` 显式 fast 追踪用例、`bin` 目录透传/旧插件兼容用例、`store` 重建保留/清除/覆盖用例；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 303 + bin 14 + 集成测试）。

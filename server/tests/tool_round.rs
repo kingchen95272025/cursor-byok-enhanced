@@ -854,6 +854,7 @@ async fn one_run_can_auto_compact_again_after_more_tool_output() {
             thinking_budget_tokens: None,
             preset_context: None,
             preset_effort: None,
+            preset_fast: None,
         })
         .await
         .unwrap();

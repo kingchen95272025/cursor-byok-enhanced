@@ -53,6 +53,7 @@ fn model_input() -> ModelConfigInput {
         thinking_budget_tokens: None,
         preset_context: None,
         preset_effort: None,
+        preset_fast: None,
     }
 }
 

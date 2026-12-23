@@ -1352,6 +1352,7 @@ mod tests {
             } else {
                 ModelLatency::Standard
             },
+            latency_explicit: false,
             max_output_tokens: None,
             context_window_tokens: context,
             supports_image_generation: false,

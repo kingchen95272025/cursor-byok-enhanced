@@ -26,6 +26,7 @@ pub fn requested_model(request: &pb::AgentRunRequest) -> Result<ModelSpec> {
                 effort: None,
             },
             latency: ModelLatency::Standard,
+            latency_explicit: false,
             max_output_tokens: None,
             context_window_tokens: None,
             supports_image_generation: false,
@@ -91,6 +92,7 @@ fn from_requested(
             effort: None,
         },
         latency: ModelLatency::Standard,
+        latency_explicit: false,
         max_output_tokens: None,
         context_window_tokens: None,
         supports_image_generation: false,
@@ -106,9 +108,15 @@ fn from_requested(
             }
             "thinking" => spec.reasoning.enabled |= parse_bool(parameter)?,
             "fast" => {
-                if parse_bool(parameter)? {
-                    spec.latency = ModelLatency::Fast;
-                }
+                // Record that the client chose the latency explicitly, even
+                // when it chose false, so a console Fast preset never
+                // overrides a manual model-menu selection.
+                spec.latency_explicit = true;
+                spec.latency = if parse_bool(parameter)? {
+                    ModelLatency::Fast
+                } else {
+                    ModelLatency::Standard
+                };
             }
             "context" => {
                 spec.context_window_tokens =
@@ -172,5 +180,40 @@ mod tests {
         let model = from_requested(&requested, None).expect("context parameter parses");
 
         assert_eq!(model.context_window_tokens, Some(1_000_000));
+    }
+
+    #[test]
+    fn tracks_whether_the_fast_parameter_was_explicit() {
+        let implicit = pb::RequestedModel {
+            model_id: "test-model".into(),
+            ..Default::default()
+        };
+        let model = from_requested(&implicit, None).expect("no parameters parses");
+        assert_eq!(model.latency, ModelLatency::Standard);
+        assert!(!model.latency_explicit);
+
+        let explicit_false = pb::RequestedModel {
+            model_id: "test-model".into(),
+            parameters: vec![pb::requested_model::ModelParameterValue {
+                id: "fast".into(),
+                value: "false".into(),
+            }],
+            ..Default::default()
+        };
+        let model = from_requested(&explicit_false, None).expect("fast=false parses");
+        assert_eq!(model.latency, ModelLatency::Standard);
+        assert!(model.latency_explicit);
+
+        let explicit_true = pb::RequestedModel {
+            model_id: "test-model".into(),
+            parameters: vec![pb::requested_model::ModelParameterValue {
+                id: "fast".into(),
+                value: "true".into(),
+            }],
+            ..Default::default()
+        };
+        let model = from_requested(&explicit_true, None).expect("fast=true parses");
+        assert_eq!(model.latency, ModelLatency::Fast);
+        assert!(model.latency_explicit);
     }
 }

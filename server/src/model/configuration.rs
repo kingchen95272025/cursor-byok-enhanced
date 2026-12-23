@@ -140,6 +140,8 @@ pub struct ModelConfigInput {
     pub preset_context: Option<String>,
     #[serde(default)]
     pub preset_effort: Option<String>,
+    #[serde(default)]
+    pub preset_fast: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -170,6 +172,7 @@ pub struct ModelConfig {
     pub thinking_budget_tokens: Option<u64>,
     pub preset_context: Option<String>,
     pub preset_effort: Option<String>,
+    pub preset_fast: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -250,6 +253,16 @@ impl ModelConfig {
             .filter(|value| REASONING_EFFORTS.contains(value))
     }
 
+    /// A still-supported Fast preset ("true" enables Fast, "false" pins the
+    /// standard latency). Unknown values are ignored like other presets.
+    pub fn preset_fast_value(&self) -> Option<bool> {
+        match self.preset_fast.as_deref() {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            _ => None,
+        }
+    }
+
     pub fn configure(&self, model: &mut super::ModelSpec) {
         model.display_name = Some(self.display_name.clone());
         // A request-selected context is authoritative. Use the saved preset
@@ -269,6 +282,17 @@ impl ModelConfig {
                     });
         }
         model.reasoning.enabled |= model.reasoning.effort.is_some();
+        // An explicit `fast` parameter from the client (including fast=false)
+        // wins over the console preset, mirroring context/effort.
+        if !model.latency_explicit {
+            if let Some(fast) = self.preset_fast_value() {
+                model.latency = if fast {
+                    ModelLatency::Fast
+                } else {
+                    ModelLatency::Standard
+                };
+            }
+        }
     }
 }
 
@@ -312,6 +336,7 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
 
     let preset_context = normalize_preset_context(input.preset_context.as_deref());
     let preset_effort = normalize_preset_effort(input.preset_effort.as_deref());
+    let preset_fast = normalize_preset_fast(input.preset_fast.as_deref());
     let normalized = ModelConfigInput {
         sort_order: input.sort_order.max(0),
         display_name,
@@ -349,6 +374,7 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
         thinking_budget_tokens: positive(input.thinking_budget_tokens, "thinking budget")?,
         preset_context,
         preset_effort,
+        preset_fast,
     };
     resolve_request_url(
         normalized.model_type,
@@ -524,6 +550,19 @@ fn normalize_preset_effort(value: Option<&str>) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
+/// Fast presets are stored as canonical "true"/"false" strings so the bridge
+/// catalogue keeps the same absent/empty/value protocol as context and effort.
+/// Unknown values stay verbatim so the catalogue can warn and fall back.
+fn normalize_preset_fast(value: Option<&str>) -> Option<String> {
+    let value = value?.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" => None,
+        "true" | "on" | "1" => Some("true".into()),
+        "false" | "off" | "0" => Some("false".into()),
+        _ => Some(value),
+    }
+}
+
 fn normalize_effort(value: Option<&str>, allow_empty: bool) -> Result<Option<String>> {
     let value = value.unwrap_or_default().trim().to_ascii_lowercase();
     if value.is_empty() && allow_empty {
@@ -603,6 +642,10 @@ pub struct ModelSpec {
     pub display_name: Option<String>,
     pub reasoning: ReasoningSpec,
     pub latency: ModelLatency,
+    /// Whether the request carried an explicit `fast` parameter (even
+    /// `fast=false`). Presets only fill latency when the client did not choose.
+    #[serde(default)]
+    pub latency_explicit: bool,
     pub max_output_tokens: Option<u64>,
     pub context_window_tokens: Option<u64>,
     #[serde(default)]
@@ -618,6 +661,7 @@ impl ModelSpec {
             display_name: None,
             reasoning: ReasoningSpec::default(),
             latency: ModelLatency::Standard,
+            latency_explicit: false,
             max_output_tokens: None,
             context_window_tokens: None,
             supports_image_generation: false,
@@ -780,12 +824,17 @@ mod tests {
             thinking_budget_tokens: input.thinking_budget_tokens,
             preset_context: input.preset_context.clone(),
             preset_effort: input.preset_effort.clone(),
+            preset_fast: input.preset_fast.clone(),
             created_at_ms: 0,
             updated_at_ms: 0,
         }
     }
 
-    fn preset_config(context: Option<&str>, effort: Option<&str>) -> ModelConfig {
+    fn preset_config(
+        context: Option<&str>,
+        effort: Option<&str>,
+        fast: Option<&str>,
+    ) -> ModelConfig {
         let mut value = json!({
             "display_name": "Probe",
             "type": "openai",
@@ -801,48 +850,63 @@ mod tests {
         if let Some(effort) = effort {
             value["preset_effort"] = json!(effort);
         }
+        if let Some(fast) = fast {
+            value["preset_fast"] = json!(fast);
+        }
         let input: ModelConfigInput = serde_json::from_value(value).expect("valid model input");
         config_from(&normalize_model_input(&input).unwrap())
     }
 
     #[test]
     fn presets_fill_missing_request_parameters_but_the_request_wins() {
-        // The console writes "200K"/"Medium"; normalization canonicalises the
-        // stored preset spelling.
-        let preset = preset_config(Some("200K"), Some("Medium"));
+        // The console writes "200K"/"Medium"/"true"; normalization
+        // canonicalises the stored preset spelling.
+        let preset = preset_config(Some("200K"), Some("Medium"), Some("true"));
         assert_eq!(preset.preset_context.as_deref(), Some("200k"));
         assert_eq!(preset.preset_effort.as_deref(), Some("medium"));
+        assert_eq!(preset.preset_fast.as_deref(), Some("true"));
         let mut spec = ModelSpec::new("probe/model");
         preset.configure(&mut spec);
         assert_eq!(spec.context_window_tokens, Some(200_000));
         assert_eq!(spec.reasoning.effort.as_deref(), Some("medium"));
         assert!(spec.reasoning.enabled);
+        assert_eq!(spec.latency, ModelLatency::Fast);
 
-        // An explicit Cursor parameter always wins over the console preset.
+        // An explicit Cursor parameter always wins over the console preset,
+        // including an explicit fast=false.
         let mut requested = ModelSpec::new("probe/model");
         requested.context_window_tokens = Some(500_000);
         requested.reasoning.effort = Some("max".into());
+        requested.latency = ModelLatency::Standard;
+        requested.latency_explicit = true;
         preset.configure(&mut requested);
         assert_eq!(requested.context_window_tokens, Some(500_000));
         assert_eq!(requested.reasoning.effort.as_deref(), Some("max"));
+        assert_eq!(requested.latency, ModelLatency::Standard);
     }
 
     #[test]
     fn unsupported_presets_are_ignored_by_configure() {
-        let stale = preset_config(Some("128000"), Some("turbo"));
+        let stale = preset_config(Some("128000"), Some("turbo"), Some("maybe"));
         let mut spec = ModelSpec::new("probe/model");
         stale.configure(&mut spec);
         // 128000 no longer matches the declared 1M window: fall back to it.
         assert_eq!(spec.context_window_tokens, Some(1_000_000));
         assert_eq!(spec.reasoning.effort, None);
         assert!(!spec.reasoning.enabled);
+        assert_eq!(spec.latency, ModelLatency::Standard);
 
         // A numeric preset equal to the declared window canonicalises and works.
-        let numeric = preset_config(Some("1000000"), Some("low"));
+        let numeric = preset_config(Some("1000000"), Some("low"), Some("off"));
         assert_eq!(numeric.preset_context.as_deref(), Some("1m"));
+        assert_eq!(numeric.preset_fast.as_deref(), Some("false"));
         let mut spec = ModelSpec::new("probe/model");
+        spec.latency = ModelLatency::Fast;
         numeric.configure(&mut spec);
         assert_eq!(spec.context_window_tokens, Some(1_000_000));
         assert_eq!(spec.reasoning.effort.as_deref(), Some("low"));
+        // The preset explicitly pins the standard latency when the request
+        // did not choose a fast parameter.
+        assert_eq!(spec.latency, ModelLatency::Standard);
     }
 }

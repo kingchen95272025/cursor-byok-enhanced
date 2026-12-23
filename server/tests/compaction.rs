@@ -49,6 +49,7 @@ async fn summarize_replaces_model_history_and_preserves_cursor_history() {
             thinking_budget_tokens: None,
             preset_context: None,
             preset_effort: None,
+            preset_fast: None,
         })
         .await
         .unwrap();
@@ -227,6 +228,7 @@ async fn automatic_compaction_preflights_provider_input_and_records_rebuilt_toke
             thinking_budget_tokens: None,
             preset_context: None,
             preset_effort: None,
+            preset_fast: None,
         })
         .await
         .unwrap();
@@ -344,6 +346,7 @@ async fn incremental_preflight_uses_conversation_anchor_across_model_switch() {
             thinking_budget_tokens: None,
             preset_context: None,
             preset_effort: None,
+            preset_fast: None,
         })
         .await
         .unwrap();
@@ -373,6 +376,7 @@ async fn incremental_preflight_uses_conversation_anchor_across_model_switch() {
             thinking_budget_tokens: None,
             preset_context: None,
             preset_effort: None,
+            preset_fast: None,
         })
         .await
         .unwrap();
@@ -450,6 +454,7 @@ async fn irreducibly_oversized_current_input_fails_before_provider_dispatch() {
             thinking_budget_tokens: None,
             preset_context: None,
             preset_effort: None,
+            preset_fast: None,
         })
         .await
         .unwrap();
@@ -510,6 +515,7 @@ fn windowed_model(model_id: &str, context_window_tokens: Option<u64>) -> ModelCo
         thinking_budget_tokens: None,
         preset_context: None,
         preset_effort: None,
+        preset_fast: None,
     }
 }
 

@@ -68,6 +68,7 @@ async fn add_classifier_model(store: &cursor_server::store::Store) {
         thinking_budget_tokens: None,
         preset_context: None,
         preset_effort: None,
+        preset_fast: None,
     };
     store.replace_bridge_models(&[input]).await.unwrap();
 }

@@ -193,6 +193,7 @@ fn model_input(model: LegacyModel) -> Result<ModelConfigInput> {
         thinking_budget_tokens: positive(model.thinking_budget_tokens),
         preset_context: None,
         preset_effort: None,
+        preset_fast: None,
     })
 }
 

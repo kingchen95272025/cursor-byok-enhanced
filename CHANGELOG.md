@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.62 — 2026-12-24
+
+- **新增（控制台「模型」卡片 Fast 默认预设）**：
+  - `effective.json` `preset.fast`（缺失=保留已存值兼容旧插件，空串=清除，`"true"`/`"false"`=设置）；`ModelConfigInput/ModelConfig` 增加 `preset_fast`，规范化 `"true"`/`"false"`（兼容 `on`/`off`/`1`/`0`）。
+  - 迁移 `0014_model_preset_fast.sql` 给 `model_configs` 增加 `preset_fast`；`replace_bridge_models` 目录重建时保留未携带的既有 Fast 预设、空串清除、有值写入。
+  - `available_model()` 将合法 Fast 预设作为默认变体（`fast == default_fast`），非法值 warn 回退 `false`；`ModelSpec` 增加 `latency_explicit`，Cursor 请求显式 `fast` 参数（含 `false`）优先，未携带时 `ModelConfig::configure()` 才应用 `preset_fast`。
+  - 测试：目录默认变体/非法回退、预设填充与请求优先、显式 fast 追踪、目录透传与旧插件兼容、存储重建保留/清除/覆盖；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 303 + bin 14 + 集成测试）。
+- 版本号升至 0.2.62。
+
 ## 0.2.61 — 2026-12-23
 
 - **修复（issue #61：v0.3.19 继续历史会话时 checkpoint 发布报 SQLite 787 FOREIGN KEY constraint failed）**：

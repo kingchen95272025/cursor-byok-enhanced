@@ -1112,6 +1112,7 @@ async fn injected_user_context_interrupts_automatic_compaction() {
             thinking_budget_tokens: None,
             preset_context: None,
             preset_effort: None,
+            preset_fast: None,
         })
         .await
         .unwrap();

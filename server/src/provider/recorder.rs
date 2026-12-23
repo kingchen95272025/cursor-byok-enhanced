@@ -490,6 +490,7 @@ mod tests {
                 thinking_budget_tokens: None,
                 preset_context: None,
                 preset_effort: None,
+                preset_fast: None,
             })
             .await
             .unwrap();
