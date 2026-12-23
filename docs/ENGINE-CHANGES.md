@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.60**，对应插件 `0.3.20`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.61**，对应插件 `0.3.21`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -19,7 +19,7 @@
 | 模型上下文档位 | 默认 Context 档位跟随模型声明的上下文窗口（1M → `1m`，自定义窗口用数值）；规则内容重复去重 | `cursor/services/model_catalog.rs`、`cursor/compile/context.rs` |
 | 模型预设 | 控制台按模型的默认 Context / Effort 预设（`model_configs.preset_*`）；预设变体记为默认，失效回退告警，目录重建保留 | `model/configuration.rs`、`cursor/services/model_catalog.rs`、`store/models.rs`、`migrations/0013_model_presets.sql`、`bin/cursor-magpie-bridge.rs` |
 | 根消息编码 | 根消息 JSON 固定 `role` 首位（匹配客户端 `{"role":"user"`/`{"role":"tool"` 前缀）；旧根 Blob 按摘要比对重编码迁移 | `checkpoint/messages/encode.rs`、`checkpoint/roots.rs` |
-| 编辑锚点 | 每轮 `UserMessage` 写入 `conversation_state_blob_id`（本轮开始前 state Blob，`SetBlobArgs` 下发）；复用 turn 缺锚点时 warn 自检 | `checkpoint/turns.rs` |
+| 编辑锚点 | 每轮 `UserMessage` 写入 `conversation_state_blob_id`（本轮开始前 state Blob，`SetBlobArgs` 下发）；复用 turn 缺锚点时 warn 自检；缺失历史 Blob 的引用边跳过 | `checkpoint/turns.rs`、`store/cas.rs` |
 | 存储 | 目录原子替换；轻量内存库；端口持久化；Read 图片 Blob 同步与 Step 引用边 | `store/models.rs`、`store/sqlite.rs`、`conversation/output.rs`、`checkpoint/turns.rs` |
 | Linux | 用户级证书信任判定；vendored OpenSSL | `local_app/ca/mod.rs`、`server/Cargo.toml`、`Cargo.lock` |
 
@@ -201,7 +201,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.60
+  --version          → 输出 0.2.61
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -221,7 +221,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.60`。
+- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.61`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -640,3 +640,11 @@ is_background =
   - `GET /__byok-api__/account`：`mode`（`virtual` / `real` / `signedOut`）、`email`、`legacyRealToken`（`cursor.accessToken` 是否残留真实令牌）、`hasBackup` / `backupEmail` / `backupSavedAt`。
   - `POST /__byok-api__/account/switch` `{ "mode": "virtual" | "real" }`：切虚拟账号前把 `cursorAuth/%`、`cursor.accessToken`、`workbench.experiments.statsigBootstrap` 备份到 `<data_dir>/account-backup.json`（0600；当前已是虚拟账号时不覆盖备份），写入 7 个虚拟账号字段 + `cursor.accessToken` + 本地 Statsig 缓存；`real` 从备份恢复全部原值并删除备份（无备份时删除虚拟字段回到未登录状态）。
 - **验证**：`analytics.rs` 3 项、`account.rs` 6 项新单测；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 300 + 集成测试）。真机（macOS，Cursor 3.36.4）：控制台 `GET /api/account` → `POST /api/account/switch {"mode":"virtual"}` → 重启客户端首次即 `local_computer_use gate on at activation`、sidecar `0.0.1030` 校验通过、`source="local"`；客户端将虚拟令牌加密为 `cursor-safe-storage:v1:`（347 字节），`cursor.accessToken` 保持虚拟令牌、无真实账号回写；切回 `real` 后恢复原密文（859）、原 JWT（413）与真实 Statsig 缓存，重启后 `source="upstream"`。
+
+### 4.22 历史会话缺失 Blob 的引用边容错（issue #61，0.2.61）
+
+- **现象**：恢复已有长会话并发送新消息时，Agent 中断并显示 Server error；引擎日志 `failed to build or publish Cursor checkpoint`，错误为 `(code: 787) FOREIGN KEY constraint failed`，同一会话重试 / resume 仍失败。客户端 `agentKv:blob:*` 仍可读取历史 Blob，但 Bridge `blobs` 表中没有。
+- **机制**：0.2.59 的编辑锚点（4.20）把 `base`（请求 `conversation_state`）中全部历史 `turns` / `root_prompt_messages_json` 的 Blob ID 作为 `blob_edges` 子引用写入；`blob_edges` 的 `parent_blob_id` / `child_blob_id` 均外键引用 `blobs(blob_id)`。历史 turn 不经过 `hydrate_messages`（只拉取 root messages），本地缺失时第一条缺失 child 的边即触发 787，整个 checkpoint 发布失败。复用 turn 的 wrapper edges（`user_message` / `steps`）与 `step_blob_edges`（Read 图片 `data_blob_id`）同理。
+- **修复（`store/cas.rs`）**：`Store::put_blob` 在事务内按 child 是否存在于本地 `blobs` 分组，只为存在的 child 写 `blob_edges`；缺失 child 的边跳过并输出聚合 `warn`（`parent_blob_id`、`skipped_edges`、`fields`、`first_child_blob_id`）。缺失历史 Blob 不主动回拉：checkpoint 只回传 ID 列表，引擎后续需要字节的路径（`hydrate_messages` 的 `get_with_retry`、`ensure_turn` 的 `sync.get`）已有按需 GET + SHA-256 校验 + 本地缓存。`put_blob_tx` 的 `blobs` / `blob_edges` 写入错误包装为 `Error::Store`，文案带表名与 `parent_blob_id` / `child_blob_id` / `field_name`。
+- **边界**：不改变发给客户端的 checkpoint 内容（turns / roots / anchor state ID 原样保留）；只影响本地 `blob_edges` 辅助表（清理防误删用，缺失 child 本地本无数据）。
+- **验证**：`store::cas` 单测 2 项 + `tests/root_encoding.rs::history_resume_with_missing_local_turn_blob_publishes_checkpoint`；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿。

@@ -406,3 +406,74 @@ async fn user_message_anchors_pre_turn_state_for_history_edit_fast_path() {
         "the anchor restores the pre-turn roots used as baseHistory"
     );
 }
+
+/// Resuming a history conversation whose Turn Blobs only live in the Cursor
+/// client must still publish checkpoints. The state anchor references every
+/// history Turn id; Blob edges for children the bridge store lacks used to
+/// fail the publish with SQLite 787 FOREIGN KEY constraint failed (issue #61).
+#[tokio::test]
+async fn history_resume_with_missing_local_turn_blob_publishes_checkpoint() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(text_reply("first reply"));
+    let registry = registry(store.clone(), provider.clone());
+
+    let (checkpoints, _) = run_turn(
+        &registry,
+        "history-1",
+        user_request(
+            "history-missing-blob",
+            "history-1",
+            None,
+            "第一轮",
+            "user-1",
+        ),
+    )
+    .await;
+    let first = settled_state(&checkpoints);
+    assert_eq!(first.turns.len(), 1);
+
+    // The Cursor client still has this Turn Blob in `agentKv:blob:*`, but the
+    // bridge database does not (for example a conversation created before
+    // takeover, or one whose history Blobs were never hydrated locally).
+    let turn_id = BlobId::from_bytes(&first.turns[0]).unwrap();
+    sqlx::query("DELETE FROM blob_edges WHERE parent_blob_id = ? OR child_blob_id = ?")
+        .bind(turn_id.as_bytes().as_slice())
+        .bind(turn_id.as_bytes().as_slice())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM blobs WHERE blob_id = ?")
+        .bind(turn_id.as_bytes().as_slice())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert!(store.get_blob(&turn_id).await.unwrap().is_none());
+
+    provider.push(text_reply("second reply"));
+    let (checkpoints, set_blobs) = run_turn(
+        &registry,
+        "history-2",
+        user_request(
+            "history-missing-blob",
+            "history-2",
+            Some(first.clone()),
+            "第二轮",
+            "user-2",
+        ),
+    )
+    .await;
+    let second = settled_state(&checkpoints);
+    assert_eq!(second.turns.len(), 2);
+    assert_eq!(
+        second.turns[0], first.turns[0],
+        "the history Turn id must be carried through unchanged"
+    );
+    let second_user = turn_user_message(&store, &second, 1).await;
+    assert!(
+        set_blobs.contains(&second_user.conversation_state_blob_id),
+        "the anchor state Blob must reach the client via SetBlobArgs"
+    );
+    let second_anchor = anchored_state(&store, &second_user).await;
+    assert_eq!(second_anchor.turns.as_slice(), &second.turns[..1]);
+}

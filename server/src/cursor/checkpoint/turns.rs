@@ -205,7 +205,9 @@ impl CheckpointBuilder {
 }
 
 /// Blobs the anchored state references, so cleanup keeps the history the
-/// client reads from the anchor.
+/// client reads from the anchor. Resumed history Blobs may exist only in the
+/// client's `agentKv` store; `Store::put_blob` skips edges to children missing
+/// from the local store instead of failing the checkpoint publish.
 fn state_blob_edges(state: &pb::ConversationStateStructure) -> Vec<BlobEdge> {
     let mut edges = Vec::new();
     for (index, raw) in state.turns.iter().enumerate() {

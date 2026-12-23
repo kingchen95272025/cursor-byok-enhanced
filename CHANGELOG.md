@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.61 — 2026-12-23
+
+- **修复（issue #61：v0.3.19 继续历史会话时 checkpoint 发布报 SQLite 787 FOREIGN KEY constraint failed）**：
+  - **根因**：0.2.59 的编辑锚点（`checkpoint/turns.rs::anchor_user_message_state`）为每轮新 turn 的 `UserMessage` 写入 `conversation_state_blob_id`，并把请求 `conversation_state`（`base`）中全部历史 `turns` 与 `root_prompt_messages_json` 的 Blob ID 作为 `blob_edges` 子引用写入。恢复历史会话发送新消息时，这些历史 Blob 只存在于客户端 `agentKv:blob:*`，桥接本地 `blobs` 表没有对应记录，`blob_edges.child_blob_id` 外键立即失败（SQLite 787），checkpoint worker 报 `failed to build or publish Cursor checkpoint`、Run 失败，重试 / resume 必然复现。`project_turns` 复用 turn 的 wrapper edges 与 `step_blob_edges` 对本地缺失 Blob 有同类暴露。
+  - **修复（`store/cas.rs`）**：`Store::put_blob` 写入前按 child 是否在本地 `blobs` 表把 `edges` 分组，只为存在的 child 写入 `blob_edges`；缺失 child 的边跳过并汇总 `tracing::warn!`（parent Blob id、跳过数量、引用类型 `field_name`、首个 child Blob id），不阻断 checkpoint 发布；不主动回拉历史 Blob（checkpoint 只回传 ID，`hydrate_messages` / `ensure_turn` 已有按需 GET + SHA-256 校验）。`put_blob_tx` 的 `blobs` / `blob_edges` 写入错误包装为 `Error::Store`，文案带表名与 `parent_blob_id` / `child_blob_id` / `field_name`，便于区分依赖缺失与其他外键问题。
+  - **测试**：`store::cas` 新增 2 项（缺失 child 的 edge 跳过、存在 child 的 edge 保留；`put_blob_tx` 外键错误文案含表名与引用字段）；`tests/root_encoding.rs` 新增 `history_resume_with_missing_local_turn_blob_publishes_checkpoint`（删除本地历史 turn Blob 后带 `conversation_state` 续聊，仍发布 settled checkpoint、历史 turn id 原样保留、anchor state 经 `SetBlobArgs` 下发）。`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿。
+- 版本号升至 0.2.61。
+
 ## 0.2.60 — 2026-12-23
 
 - **新增（issue #56：虚拟账号下启用本地 Computer Use；控制台虚拟账号 / 真实账号切换接口）**：
