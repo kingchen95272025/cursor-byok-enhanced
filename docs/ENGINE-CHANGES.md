@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.56**，对应插件 `0.3.14`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.57**，对应插件 `0.3.17`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -17,6 +17,7 @@
 | 子代理完成 | header 兼容、结构校验、5 分钟去重、活跃流注入 / 重放 / 唤醒、跨 transport 转发与上下文注入重定向、状态回写 | `cursor/compile/*`、`cursor/conversation/*`、`cursor/checkpoint/*` |
 | MCP 大目录 | 根运行与子代理超过 8,000 tokens 时紧凑渲染（缺 `GetMcpTools` 的 mode 自动补工具定义）；规则去重；投影只保留最新 request-context | `cursor/compile/context.rs`、`cursor/compile/run.rs`、`cursor/prompting/compiler.rs`、`model/projection.rs`、`run/engine.rs` |
 | 模型上下文档位 | 默认 Context 档位跟随模型声明的上下文窗口（1M → `1m`，自定义窗口用数值）；规则内容重复去重 | `cursor/services/model_catalog.rs`、`cursor/compile/context.rs` |
+| 根消息编码 | 根消息 JSON 固定 `role` 首位（匹配客户端 `{"role":"user"`/`{"role":"tool"` 前缀）；旧根 Blob 按摘要比对重编码迁移 | `checkpoint/messages/encode.rs`、`checkpoint/roots.rs` |
 | 存储 | 目录原子替换；轻量内存库；端口持久化；Read 图片 Blob 同步与 Step 引用边 | `store/models.rs`、`store/sqlite.rs`、`conversation/output.rs`、`checkpoint/turns.rs` |
 | Linux | 用户级证书信任判定；vendored OpenSSL | `local_app/ca/mod.rs`、`server/Cargo.toml`、`Cargo.lock` |
 
@@ -198,7 +199,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.56
+  --version          → 输出 0.2.57
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -218,7 +219,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.56`。
+- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.57`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -602,3 +603,11 @@ is_background =
 - **根因**：0.2.53 起官方模型 HTTP/2 `AgentService/Run` 与 `CursorProxy` 转发改经 `NetworkClients::cursor_client()`（reqwest + `use_native_tls()` + 系统代理）。`server/Cargo.toml` 的 reqwest 特性开启了 `http2` 与 `native-tls` 但缺少 `native-tls-alpn`；reqwest 0.12 中 native-tls 后端的 ALPN 全部受该特性门控（`async_impl/client.rs` 的 `request_alpns(&["h2", "http/1.1"])` 与 `connect.rs` 的 `negotiated_alpn() == b"h2" → negotiated_h2()`），未启用时客户端不发送 ALPN 也不会切换 h2，实际只能发 HTTP/1.1。`agentn.global.api5.cursor.sh` 是 HTTP/2-only 服务端（`api2.cursor.sh` 同时支持 HTTP/1.1 与 HTTP/2），因此必失败。
 - **修复**：reqwest features 增加 `native-tls-alpn`（启用 `native-tls/alpn` 与 `hyper-tls/alpn`；native-tls 0.2.18 的 Schannel / Security Framework / OpenSSL 后端均实现 ALPN；不引入新依赖、不改 `Cargo.lock`）。native-tls 客户端通告 `h2, http/1.1` 并按协商结果切换 h2；不支持 h2 的上游与本地 HTTP 连接保持原行为。
 - **验证**：`network::tests::native_tls_clients_advertise_h2_over_alpn` 捕获 `client_builder` 发出的 TLS ClientHello，断言 ALPN 列表含 `h2` 与 `http/1.1`（移除该特性时用例失败：`client did not advertise h2 ALPN: []`）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿；Windows 真机验证见 CHANGELOG。
+
+### 4.18 根消息 JSON 键序与旧根 Blob 迁移（issue #59，0.2.57）
+
+- **现象**：在经桥接接管的会话中编辑已发送消息并重新提交，客户端报 `无法重新提交此消息：turn N is not in the model prompt`；与是否暂停无关，任意消息编辑重发都会失败。
+- **根因**：Cursor 客户端编辑/回滚历史时按根消息 JSON 的字节前缀识别消息：`_be`（`molten/dist/engine/engine.cjs`）只把以 `{"role":"user"` 开头的根消息当作候选，并在其中搜索 JSON 转义的 `<user_query>\n{用户文本前 200 字}`，找不到即抛出该错误；`SP` 的 toolCallId 回滚替换（`{"role":"tool"` 前缀）与 `<user_info>` 路径重写（`{"role":"user"` 前缀）同样依赖 `role` 首位。引擎 `wire_message` 用 `serde_json::Map` 构造对象，但 `cursor-server` 目标构建未启用 `serde_json/preserve_order`（`Map = BTreeMap`；仅 tree-sitter 的 build-dependencies 启用了该特性，不参与目标依赖统一），键名按字母序输出为 `{"content":…,"id":…,"role":"user"}`，前缀检查恒为 false。
+- **修复**：`encode.rs` 新增 `#[derive(Serialize)] struct WireMessage { role, content, id, providerOptions }`，`stable_messages` / `staged_tool_round` / `staged_final` 直接序列化该结构，字段顺序固定为 `role → content → id → providerOptions`；不启用全局 `serde_json/preserve_order`，避免既有 `bridge.db` 中 `payload_json` 键序变化触发 `put_message_tx` 的“同 id 不同内容”错误。
+- **旧会话迁移**：`roots.rs::project_roots` 以 `BlobId::digest(wire_message)` 与既有根 id 比对，一致则复用、不一致（旧键序或 system prompt 变化）则重新 `persist` 并经 `SetBlobArgs` 下发；保留“stable history 不可缩短 / 本运行生成根不可变化”校验。升级后旧会话发送下一条消息时一次性迁移全部根 Blob；仅打开旧会话直接点编辑（不触发新 run）仍会失败一次，属客户端本地状态限制。
+- **验证**：`messages/tests.rs` 新增 `root_messages_encode_role_first_and_match_client_history_edit`（system/user/assistant/tool 前缀与客户端 `<user_query>` needle 匹配）；`tests/root_encoding.rs` 新增两项集成测试（settled checkpoint 根 Blob 均以 `{"role":"` 开头；旧序根 Blob 在下一条消息后全部重编码、重新下发且保留原用户消息）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿。

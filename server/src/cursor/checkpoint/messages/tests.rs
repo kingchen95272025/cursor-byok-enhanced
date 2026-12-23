@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use serde_json::{json, Value};
 
 use crate::model::{
-    project_messages, CanonicalMessage, ContentPart, MessageContent, ProjectedContent,
+    project_messages, CanonicalMessage, ContentPart, MessageContent, Origin, ProjectedContent,
     ProjectedMessage, ProviderReplayState, Role, ToolCall, ToolResultContent, ToolRoundAssistant,
 };
 
@@ -55,6 +55,10 @@ fn pending_tool_round_is_one_complete_assistant_message_and_round_trips() {
         42,
     )
     .unwrap();
+    assert!(
+        pending.starts_with("{\"role\":\"assistant\""),
+        "staged pending message must keep role first: {pending}"
+    );
     let wire: Value = serde_json::from_str(&pending).unwrap();
     assert_eq!(wire["id"], "1");
     assert_eq!(
@@ -621,4 +625,94 @@ fn cursor_tool_result_image_failures_use_attachment_errors() {
     };
     assert_eq!(part_index, Some(1));
     assert_eq!(image_encoding, Some("missing"));
+}
+
+/// Mirrors the Cursor client's history-edit matcher (`_be` in the desktop
+/// bundle): it only looks at root messages that begin with `{"role":"user"`
+/// and searches their JSON bytes for the JSON-escaped
+/// `<user_query>\n{first 200 UTF-16 units of the turn's user text}`.
+#[test]
+fn root_messages_encode_role_first_and_match_client_history_edit() {
+    let query = format!(
+        "请检查 \"引号\" 和 \\反斜杠 以及换行\n{}",
+        "长文本".repeat(80)
+    );
+    let runtime_text = format!("<timestamp>now</timestamp>\n<user_query>\n{query}\n</user_query>");
+    let user = CanonicalMessage::text(
+        "runtime:cursor:user:1",
+        Role::User,
+        Origin::Runtime,
+        runtime_text,
+    );
+    let assistant = decode(
+        serde_json::to_vec(&json!({
+            "role": "assistant",
+            "id": "1",
+            "content": [{
+                "type": "tool-call",
+                "toolCallId": "call-1",
+                "toolName": "Read",
+                "args": {"path": "/tmp/a"},
+            }],
+        }))
+        .unwrap()
+        .as_slice(),
+        "cursor-root:assistant".into(),
+    )
+    .unwrap();
+    let tool = decode(
+        serde_json::to_vec(&json!({
+            "role": "tool",
+            "id": "call-1",
+            "content": [{
+                "type": "tool-result",
+                "toolCallId": "call-1",
+                "toolName": "Read",
+                "result": "ok",
+            }],
+        }))
+        .unwrap()
+        .as_slice(),
+        "cursor-root:tool".into(),
+    )
+    .unwrap();
+
+    let wire = stable_messages(
+        "You are a coding assistant.",
+        &[user, assistant, tool],
+        "model",
+    )
+    .unwrap();
+    assert_eq!(wire.len(), 4);
+    assert!(
+        wire[0].starts_with(b"{\"role\":\"system\""),
+        "system root must start with role: {}",
+        String::from_utf8_lossy(&wire[0])
+    );
+    assert!(
+        wire[1].starts_with(b"{\"role\":\"user\""),
+        "user root must start with role: {}",
+        String::from_utf8_lossy(&wire[1])
+    );
+    assert!(
+        wire[2].starts_with(b"{\"role\":\"assistant\""),
+        "assistant root must start with role: {}",
+        String::from_utf8_lossy(&wire[2])
+    );
+    assert!(
+        wire[3].starts_with(b"{\"role\":\"tool\""),
+        "tool root must start with role: {}",
+        String::from_utf8_lossy(&wire[3])
+    );
+
+    // The client slices the raw user text to 200 UTF-16 units (all BMP here);
+    // JSON.stringify escapes it without quotes, like serde_json's string body.
+    let prefix: String = query.chars().take(200).collect();
+    let inner = format!("<user_query>\n{prefix}");
+    let quoted = serde_json::to_string(&inner).unwrap();
+    let needle = &quoted.as_bytes()[1..quoted.len() - 1];
+    assert!(
+        wire[1].windows(needle.len()).any(|window| window == needle),
+        "user root must contain the client's <user_query> needle"
+    );
 }

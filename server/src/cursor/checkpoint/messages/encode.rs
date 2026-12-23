@@ -34,7 +34,7 @@ pub fn stable_messages(
     }
     projected
         .iter()
-        .map(|message| serde_json::to_vec(&wire_message(message, model, None)?).map_err(Into::into))
+        .map(|message| wire_message_bytes(message, model, None))
         .collect::<std::result::Result<_, _>>()
 }
 
@@ -64,7 +64,7 @@ pub fn staged_tool_round(
                 .collect(),
         },
     };
-    Ok(serde_json::to_string(&wire_message(
+    Ok(serde_json::to_string(&wire_message_fields(
         &message,
         model,
         Some(PendingContext {
@@ -90,7 +90,7 @@ pub fn staged_final(
         .ok_or_else(|| {
             Error::Protocol("final checkpoint stage is not an assistant message".into())
         })?;
-    Ok(serde_json::to_string(&wire_message(
+    Ok(serde_json::to_string(&wire_message_fields(
         assistant,
         model,
         Some(PendingContext {
@@ -110,28 +110,36 @@ pub(super) struct PendingContext<'a> {
     tool_calls: Option<&'a [ToolCall]>,
 }
 
-pub(super) fn wire_message(
+/// Cursor root prompt messages are serialized with `role` as the first JSON
+/// key. The Cursor client matches user/tool root messages by that exact byte
+/// prefix (`{"role":"user"` / `{"role":"tool"`) when it truncates history for
+/// an edited or rolled-back turn; an alphabetically sorted map (`serde_json`
+/// defaults to `BTreeMap` here) puts `content` first and makes every
+/// edit-resubmit fail with "turn N is not in the model prompt". A struct keeps
+/// the official field order independently of `serde_json` map ordering.
+#[derive(serde::Serialize)]
+struct WireMessage {
+    role: &'static str,
+    content: Value,
+    id: String,
+    #[serde(rename = "providerOptions", skip_serializing_if = "Option::is_none")]
+    provider_options: Option<Value>,
+}
+
+fn wire_message_fields(
     message: &ProjectedMessage,
     model: &str,
     pending: Option<PendingContext<'_>>,
-) -> Result<Value> {
-    let mut root = Map::new();
-    root.insert(
-        "role".into(),
-        Value::String(role_name(&message.role).into()),
-    );
-    root.insert(
-        "content".into(),
-        match message.role {
-            // Cursor checkpoint validation requires system messages to carry a
-            // single string body; an array triggers "System message content
-            // must be a string, got array" when an official model resumes the
-            // conversation.
-            Role::System => wire_system_content(&message.content)?,
-            _ => wire_content(&message.content, model)?,
-        },
-    );
-    root.insert("id".into(), Value::String(wire_message_id(message)));
+) -> Result<WireMessage> {
+    let content = match message.role {
+        // Cursor checkpoint validation requires system messages to carry a
+        // single string body; an array triggers "System message content
+        // must be a string, got array" when an official model resumes the
+        // conversation.
+        Role::System => wire_system_content(&message.content)?,
+        _ => wire_content(&message.content, model)?,
+    };
+    let mut provider_options = None;
     if let ProjectedContent::Assistant { calls, .. } = &message.content {
         let mut cursor = Map::new();
         if let Some(pending) = pending {
@@ -168,10 +176,36 @@ pub(super) fn wire_message(
             );
         }
         if !cursor.is_empty() {
-            root.insert("providerOptions".into(), json!({"cursor": cursor}));
+            provider_options = Some(json!({"cursor": cursor}));
         }
     }
-    Ok(Value::Object(root))
+    Ok(WireMessage {
+        role: role_name(&message.role),
+        content,
+        id: wire_message_id(message),
+        provider_options,
+    })
+}
+
+fn wire_message_bytes(
+    message: &ProjectedMessage,
+    model: &str,
+    pending: Option<PendingContext<'_>>,
+) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&wire_message_fields(
+        message, model, pending,
+    )?)?)
+}
+
+#[cfg(test)]
+pub(super) fn wire_message(
+    message: &ProjectedMessage,
+    model: &str,
+    pending: Option<PendingContext<'_>>,
+) -> Result<Value> {
+    Ok(serde_json::to_value(wire_message_fields(
+        message, model, pending,
+    )?)?)
 }
 
 fn tool_identifier(name: &str, dynamic_tools: &HashSet<String>) -> String {

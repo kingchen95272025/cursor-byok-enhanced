@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.57 — 2026-12-23
+
+- **修复（issue #59：暂停后编辑已发送消息重新提交报 `turn N is not in the model prompt`）**：
+  - **根因**：Cursor 客户端编辑/回滚历史时按根消息的 JSON 字节前缀识别用户与工具消息（`{"role":"user"` / `{"role":"tool"`）：`_be` 截断 `rootPromptMessagesJson` 时只在以 `{"role":"user"` 开头的根消息中搜索转义后的 `<user_query>\n{用户文本前 200 字}`。引擎 `checkpoint/messages/encode.rs::wire_message` 经 `serde_json::Map` 序列化，而 `cursor-server` 目标构建里 `serde_json` 未启用 `preserve_order`（`Map = BTreeMap`），顶层键按字母序输出为 `{"content":…,"id":…,"role":"user"}`，前缀检查恒为 false，任意编辑重发都会失败（与 Stop 无关，取消链路无额外影响）；客户端 `SP` 回滚处理中的 `{"role":"tool"` 前缀替换与 `<user_info>` 路径重写同样失效。
+  - **修复**：`wire_message` 改由定序结构 `WireMessage`（`role` → `content` → `id` → `providerOptions`）序列化，与 Cursor 官方根消息一致；`stable_messages` / `staged_tool_round` / `staged_final` 统一走新编码；不启用全局 `serde_json/preserve_order`，避免既有 `bridge.db` 消息 `payload_json` 键序变化触发同 id 不同内容错误。
+  - **旧会话迁移**：`checkpoint/roots.rs::project_roots` 不再直接沿用 base 的根 Blob id，而是按 `BlobId::digest(wire_message)` 比对：一致复用，不一致（旧键序 / system prompt 变化）重新 `persist` 并经 `SetBlobArgs` 下发给客户端；升级后旧会话的下一条消息会一次性把全部根消息迁移为新键序，之后可编辑任意历史消息。
+  - **测试**：`checkpoint/messages/tests.rs` 新增根消息 role 首位与客户端 `_be` 匹配回归用例（system/user/assistant/tool 前缀 + `<user_query>` 转义 needle）；新增集成测试 `server/tests/root_encoding.rs` 验证 settled checkpoint 的根 Blob 均以 `{"role":"` 开头，以及旧序根 Blob 在下一条消息后全部重新编码并下发；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 287 + 集成测试全部通过）。
+- 版本号升至 0.2.57。
+
 ## 0.2.56 — 2026-12-22
 
 - **修复（issue #57：官方模型转发到 HTTP/2-only 的 `agentn.global.api5.cursor.sh` 全部失败）**：

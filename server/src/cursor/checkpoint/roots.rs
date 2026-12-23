@@ -17,41 +17,56 @@ impl CheckpointBuilder {
     ) -> Result<Vec<BlobId>> {
         let wire_messages = messages::stable_messages(&self.instructions, messages, &self.model)?;
         self.ensure_roots()?;
-        let replacement = self
-            .roots
-            .as_ref()
-            .and_then(|roots| changed_system_root(roots, &wire_messages));
-        if let Some(message) = replacement {
-            let id = self.sync.persist(&message, &[]).await?;
-            self.roots
-                .as_mut()
-                .ok_or_else(|| Error::Protocol("Cursor root frontier was not initialized".into()))?
-                .ids[0] = id;
-        }
-        let roots = self
-            .roots
-            .as_mut()
-            .ok_or_else(|| Error::Protocol("Cursor root frontier was not initialized".into()))?;
-        if wire_messages.len() < roots.ids.len() {
+        let (base_count, previous_ids, generated) = {
+            let roots = self.roots.as_ref().ok_or_else(|| {
+                Error::Protocol("Cursor root frontier was not initialized".into())
+            })?;
+            (roots.base_count, roots.ids.clone(), roots.generated.clone())
+        };
+        if wire_messages.len() < previous_ids.len() {
             return Err(Error::Protocol(format!(
                 "Cursor stable history shrank from {} to {} roots",
-                roots.ids.len(),
+                previous_ids.len(),
                 wire_messages.len()
             )));
         }
-        for (index, expected) in roots.generated.iter().enumerate() {
-            let wire_index = roots.base_count + index;
+        for (index, expected) in generated.iter().enumerate() {
+            let wire_index = base_count + index;
             if wire_messages.get(wire_index) != Some(expected) {
                 return Err(Error::Protocol(format!(
                     "Cursor stable root changed at index {wire_index}"
                 )));
             }
         }
-        for message in wire_messages.iter().skip(roots.ids.len()) {
-            roots.ids.push(self.sync.persist(message, &[]).await?);
-            roots.generated.push(message.clone());
+        let mut ids = Vec::with_capacity(wire_messages.len());
+        let mut appended = Vec::new();
+        for (index, message) in wire_messages.iter().enumerate() {
+            match previous_ids.get(index) {
+                // Reuse the existing Blob only when the serialized bytes still
+                // match its digest. A mismatch is a changed system prompt or a
+                // legacy root encoded with a different JSON key order (the
+                // Cursor client matches root messages by their `{"role":...`
+                // byte prefix); re-persisting upgrades the checkpoint to the
+                // current official encoding so editing old turns works.
+                Some(existing) if *existing == BlobId::digest(message) => {
+                    ids.push(existing.clone());
+                }
+                Some(_) => {
+                    ids.push(self.sync.persist(message, &[]).await?);
+                }
+                None => {
+                    ids.push(self.sync.persist(message, &[]).await?);
+                    appended.push(message.clone());
+                }
+            }
         }
-        Ok(roots.ids.clone())
+        let roots = self
+            .roots
+            .as_mut()
+            .ok_or_else(|| Error::Protocol("Cursor root frontier was not initialized".into()))?;
+        roots.ids = ids.clone();
+        roots.generated.extend(appended);
+        Ok(ids)
     }
 
     fn ensure_roots(&mut self) -> Result<()> {
@@ -102,13 +117,4 @@ impl CheckpointBuilder {
         });
         Ok(ids)
     }
-}
-
-fn changed_system_root(roots: &RootFrontier, messages: &[Vec<u8>]) -> Option<Vec<u8>> {
-    roots
-        .ids
-        .first()
-        .zip(messages.first())
-        .filter(|(current, message)| **current != BlobId::digest(message))
-        .map(|(_, message)| message.clone())
 }
