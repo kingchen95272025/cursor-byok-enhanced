@@ -301,3 +301,108 @@ async fn legacy_root_blobs_are_reencoded_on_the_next_run() {
         assert!(store.get_blob(&id).await.unwrap().is_some());
     }
 }
+
+async fn turn_user_message(
+    store: &Store,
+    state: &pb::ConversationStateStructure,
+    turn_index: usize,
+) -> pb::UserMessage {
+    let raw_turn = state.turns.get(turn_index).expect("turn must exist");
+    let turn_id = BlobId::from_bytes(raw_turn).unwrap();
+    let turn_bytes = store
+        .get_blob(&turn_id)
+        .await
+        .unwrap()
+        .expect("turn Blob must be persisted");
+    let wrapper = pb::ConversationTurnStructure::decode(turn_bytes.as_slice()).unwrap();
+    let Some(pb::conversation_turn_structure::Turn::AgentConversationTurn(turn)) = wrapper.turn
+    else {
+        panic!("expected an agent conversation turn");
+    };
+    let user_id = BlobId::from_bytes(&turn.user_message).unwrap();
+    let user_bytes = store
+        .get_blob(&user_id)
+        .await
+        .unwrap()
+        .expect("UserMessage Blob must be persisted");
+    pb::UserMessage::decode(user_bytes.as_slice()).unwrap()
+}
+
+async fn anchored_state(store: &Store, user: &pb::UserMessage) -> pb::ConversationStateStructure {
+    assert!(
+        !user.conversation_state_blob_id.is_empty(),
+        "UserMessage must carry conversation_state_blob_id"
+    );
+    let id = BlobId::from_bytes(&user.conversation_state_blob_id).unwrap();
+    let bytes = store
+        .get_blob(&id)
+        .await
+        .unwrap()
+        .expect("anchored ConversationStateStructure Blob must be persisted");
+    pb::ConversationStateStructure::decode(bytes.as_slice()).unwrap()
+}
+
+/// Cursor's history-edit fast path (`conversation_state_blob_id` on the edited
+/// turn's UserMessage) needs the pre-turn state whose `turns` equal the turns
+/// before the edited one. The BYOK engine must anchor every new turn because
+/// the official daemon only stamps its own local loop. Older clients (3.35.x)
+/// have no Blob-reference fallback for `rootPromptMessagesJson`.
+#[tokio::test]
+async fn user_message_anchors_pre_turn_state_for_history_edit_fast_path() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(text_reply("first reply"));
+    let registry = registry(store.clone(), provider.clone());
+
+    let (checkpoints, set_blobs) = run_turn(
+        &registry,
+        "anchor-request-1",
+        user_request("state-anchor", "anchor-request-1", None, "第一轮", "user-1"),
+    )
+    .await;
+    let first = settled_state(&checkpoints);
+    assert_eq!(first.turns.len(), 1);
+
+    let first_user = turn_user_message(&store, &first, 0).await;
+    assert!(
+        set_blobs.contains(&first_user.conversation_state_blob_id),
+        "the anchor state Blob must reach the client via SetBlobArgs"
+    );
+    let first_anchor = anchored_state(&store, &first_user).await;
+    assert!(
+        first_anchor.turns.is_empty(),
+        "the first turn anchors the empty pre-turn state"
+    );
+    // Editing turn 0 (r = 0): `turns.slice(0, 0)` must equal the anchor turns.
+    assert_eq!(first_anchor.turns.as_slice(), &first.turns[..0]);
+
+    provider.push(text_reply("second reply"));
+    let (checkpoints, set_blobs) = run_turn(
+        &registry,
+        "anchor-request-2",
+        user_request(
+            "state-anchor",
+            "anchor-request-2",
+            Some(first.clone()),
+            "第二轮",
+            "user-2",
+        ),
+    )
+    .await;
+    let second = settled_state(&checkpoints);
+    assert_eq!(second.turns.len(), 2);
+
+    let second_user = turn_user_message(&store, &second, 1).await;
+    assert!(
+        set_blobs.contains(&second_user.conversation_state_blob_id),
+        "the anchor state Blob must reach the client via SetBlobArgs"
+    );
+    let second_anchor = anchored_state(&store, &second_user).await;
+    // Client fast path when editing turn 1 (r = 1):
+    //   anchor.turns == state.turns.slice(0, 1)
+    assert_eq!(second_anchor.turns.as_slice(), &second.turns[..1]);
+    assert_eq!(
+        second_anchor.root_prompt_messages_json, first.root_prompt_messages_json,
+        "the anchor restores the pre-turn roots used as baseHistory"
+    );
+}

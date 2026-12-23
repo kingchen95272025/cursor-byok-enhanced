@@ -6,6 +6,7 @@
 
 | 角色 | 位置 | 权限 | 职责 |
 |---|---|---|---|
+| `0.2.59` | `0.3.19` | issue #59 复测：每轮新 turn 的 `UserMessage` 写入 `conversation_state_blob_id`（本轮开始前 state Blob），让 Cursor 3.35.19 编辑重发走快路径；resume 复用 turn 缺锚点时 warn 自检 |
 | `0.2.58` | `0.3.18` | issue #58：模型 Context / Effort 默认预设（console modelPresets → effective.json preset → model_configs.preset_*），预设成为默认变体、失效回退并告警，目录重建保留用户预设 |
 | `0.2.57` | `0.3.17` | issue #59：根消息 JSON 固定 `role` 首位序列化（匹配客户端 `{"role":"user"` 前缀与 `<user_query>` 搜索）；旧根 Blob 按摘要比对重新编码并下发迁移 |
 | `0.2.56` | `0.3.14` | issue #57：reqwest 启用 `native-tls-alpn`，native-tls 客户端通告 ALPN 并按协商切换 HTTP/2，修复官方模型/元数据请求访问 HTTP/2-only 的 `agentn.global.api5.cursor.sh` 失败 |
@@ -21,7 +22,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.58`，发布标签 `engine-0.2.58`
+- 当前引擎版本：`0.2.59`，发布标签 `engine-0.2.59`
 
 ## 二、独立使用与发布
 
@@ -65,9 +66,9 @@ cargo test -p cursor-server
 3. 提交后打注解标签并推送：
 
 ```sh
-git tag -a engine-0.2.58 -m "cursor-byok-enhanced engine 0.2.58"
+git tag -a engine-0.2.59 -m "cursor-byok-enhanced engine 0.2.59"
 git push origin main
-git push origin engine-0.2.58
+git push origin engine-0.2.59
 ```
 
 ### 3. 升级下游插件
@@ -87,7 +88,7 @@ git push origin engine-0.2.58
 插件的构建命令示例（与脚本一致）：
 
 ```sh
-git clone --branch engine-0.2.58 --depth 1 \
+git clone --branch engine-0.2.59 --depth 1 \
   https://github.com/kingchen95272025/cursor-byok-enhanced.git "$build/source"
 test "$(git -C "$build/source" rev-parse HEAD)" = "<pinned-commit>"
 cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \

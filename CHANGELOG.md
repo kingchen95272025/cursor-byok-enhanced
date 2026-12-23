@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.59 — 2026-12-23
+
+- **修复（issue #59 复测：Cursor 3.35.19 下编辑已发送消息仍报 `turn N is not in the model prompt`）**：
+  - **根因**：Cursor 3.35.19 客户端编辑重发（`Rme`）先读被编辑轮 `UserMessage.conversation_state_blob_id`（proto 字段 10）指向的历史状态，`turns` 前缀一致就直接采用；字段为空才退回在 `state.rootPromptMessagesJson` 中按 `{"role":"user"` 前缀 + `<user_query>\n{文本前 200 字}` 文本匹配，且 3.35.19 的备用路径不解析 32 字节 Blob 引用。agent-host daemon 只在官方本地 loop 路径为 `UserMessage` 写入 field 10（`stateBeforeMessageBlobId`）；BYOK 桥接引擎原样保存客户端 `UserMessageAction.user_message`（`gN` 构造，无 field 10），而 daemon 持久化的 `rootPromptMessagesJson` 全为 32 字节 Blob 引用（linear root 的 `promptPrefix`/`body`），备用路径必然失败。
+  - **修复**：`checkpoint/turns.rs::ensure_turn` 在写入新 turn 的 `UserMessage` 前调用 `anchor_user_message_state`：若 `conversation_state_blob_id` 为空，把本轮开始前的 `ConversationStateStructure`（`CheckpointBuilder.base`，来自请求的 `conversation_state`）编码为 Blob，经 `BlobSynchronizer::persist`（`SetBlobArgs`）下发给客户端，并写入 `UserMessage.conversation_state_blob_id`；锚点 Blob 与 `UserMessage` Blob 同时附 Blob edges（turns / root_prompt_messages_json / anchor）。客户端快路径校验 `anchor.turns == state.turns[..r]` 严格成立，不再依赖文本匹配。
+  - **自检**：`warn_missing_state_anchor` 在复用既有 turn（resume / 续写）时读取当前 turn 的 `UserMessage`，若缺少 `conversation_state_blob_id` 记录 warn 日志（`Cursor turn UserMessage has no conversation_state_blob_id; ...`）。
+  - **边界**：升级前生成的旧 turn 的 `UserMessage` 没有 field 10，3.35.x 下编辑这些旧消息仍会失败（需新建会话）；升级后的新消息一律带锚点，3.36.4 兼容。
+  - **测试**：`server/tests/root_encoding.rs` 新增 `user_message_anchors_pre_turn_state_for_history_edit_fast_path`（第一轮锚点为空 state、第二轮锚点 turns 严格等于被编辑前缀、锚点 Blob 经 `SetBlobArgs` 下发、锚点 root 与 pre-turn 一致）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 291 + bin 14 + 集成测试全部通过）。
+- 版本号升至 0.2.59。
+
 ## 0.2.58 — 2026-12-23
 
 - **新增（issue #58：模型默认 Context / Effort 预设，跨插件与引擎更新保留用户设置）**：

@@ -112,9 +112,13 @@ impl CheckpointBuilder {
             .collect::<Result<Vec<_>>>()?;
         if let Some(mut user) = self.turn_user.clone() {
             user.mode = mode;
+            self.anchor_user_message_state(&mut user).await?;
             let mut encoded = Vec::new();
             user.encode(&mut encoded)?;
-            let user_id = self.sync.persist(&encoded, &[]).await?;
+            let user_id = self
+                .sync
+                .persist(&encoded, &user_state_edges(&user))
+                .await?;
             self.turn = Some(TurnFrontier {
                 preceding: base_ids,
                 current_id: None,
@@ -146,6 +150,7 @@ impl CheckpointBuilder {
                 "current Cursor Turn is not an agent conversation turn".into(),
             ));
         };
+        self.warn_missing_state_anchor(&current).await;
         self.turn = Some(TurnFrontier {
             preceding: preceding.to_vec(),
             current_id: Some(current_id.clone()),
@@ -153,4 +158,82 @@ impl CheckpointBuilder {
         });
         Ok(())
     }
+
+    /// Cursor clients truncate history for an edited message by reading the
+    /// pre-turn conversation state recorded on the edited turn's `UserMessage`
+    /// (`conversation_state_blob_id`, proto field 10). The official daemon
+    /// stamps it for its local loop; BYOK runs never pass through that code,
+    /// so anchor each new turn here to the state it started from. Older
+    /// clients (e.g. 3.35.x) only have a fallback that matches the user query
+    /// against `rootPromptMessagesJson`, whose entries are 32-byte Blob
+    /// references rather than JSON, and reject every edit with
+    /// `turn N is not in the model prompt`.
+    async fn anchor_user_message_state(&self, user: &mut pb::UserMessage) -> Result<()> {
+        if !user.conversation_state_blob_id.is_empty() {
+            return Ok(());
+        }
+        let mut encoded = Vec::new();
+        self.base.encode(&mut encoded)?;
+        let state_id = self
+            .sync
+            .persist(&encoded, &state_blob_edges(&self.base))
+            .await?;
+        user.conversation_state_blob_id = state_id.as_bytes().to_vec();
+        Ok(())
+    }
+
+    /// Diagnoses reused turns (resume / continuation) whose `UserMessage`
+    /// predates the state anchor: editing those messages on older Cursor
+    /// clients still falls back to the root-message text matcher and fails.
+    async fn warn_missing_state_anchor(&self, current: &pb::AgentConversationTurnStructure) {
+        let Ok(user_id) = BlobId::from_bytes(&current.user_message) else {
+            return;
+        };
+        let Ok(Some(bytes)) = self.store.get_blob(&user_id).await else {
+            return;
+        };
+        if let Ok(user) = pb::UserMessage::decode(bytes.as_slice()) {
+            if user.conversation_state_blob_id.is_empty() {
+                tracing::warn!(
+                    request_id = self.sync.request_id(),
+                    user_message_id = %user.message_id,
+                    "Cursor turn UserMessage has no conversation_state_blob_id; editing this message on older Cursor clients will fail"
+                );
+            }
+        }
+    }
+}
+
+/// Blobs the anchored state references, so cleanup keeps the history the
+/// client reads from the anchor.
+fn state_blob_edges(state: &pb::ConversationStateStructure) -> Vec<BlobEdge> {
+    let mut edges = Vec::new();
+    for (index, raw) in state.turns.iter().enumerate() {
+        if let Ok(child) = BlobId::from_bytes(raw) {
+            edges.push(BlobEdge {
+                child,
+                field_name: format!("conversation_state.turns[{index}]"),
+            });
+        }
+    }
+    for (index, raw) in state.root_prompt_messages_json.iter().enumerate() {
+        if let Ok(child) = BlobId::from_bytes(raw) {
+            edges.push(BlobEdge {
+                child,
+                field_name: format!("conversation_state.root_prompt_messages_json[{index}]"),
+            });
+        }
+    }
+    edges
+}
+
+fn user_state_edges(user: &pb::UserMessage) -> Vec<BlobEdge> {
+    BlobId::from_bytes(&user.conversation_state_blob_id)
+        .map(|child| {
+            vec![BlobEdge {
+                child,
+                field_name: "conversation_state_blob_id".into(),
+            }]
+        })
+        .unwrap_or_default()
 }
