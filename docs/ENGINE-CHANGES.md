@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.59**，对应插件 `0.3.19`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.60**，对应插件 `0.3.20`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -13,7 +13,7 @@
 | 上行协议 | `data_binary` / hex 双编码；容忍 3.27 tag 7；模型无关 append 路由到本地 | `api/cursor/bidi.rs`、`api/cursor/handlers.rs`、`protocols/cursor/agent_v1.proto` |
 | 请求协议 | HTTP/1.0 `RunPoll`、HTTP/2 `AgentService/Run` 双向流（transport 级单调 seqno、无模型首帧有界等待）、Agent Review bidi/poll、GetServerConfig 随协议选择放开、hudsucker 保留上游 h2 | `api/cursor/run_poll.rs`、`local_app/agent_stream.rs`、`api/cursor/bugbot.rs`、`cursor/services/server_config.rs`、`vendor/hudsucker` |
 | 无头入口 | 新增 `cursor-magpie-bridge` 二进制、目录热更新、CA 初始化、生命周期 | `bin/cursor-magpie-bridge.rs`、`config.rs`、`local_app/mod.rs` |
-| Statsig / 目录 | 后台任务 gate、agent host gate、djb2 十进制、`LocalCatalogOnly`、Auto 隐藏、合并降级 | `cursor/services/analytics.rs`、`cursor/services/model_catalog.rs` |
+| Statsig / 目录 | 后台任务 gate、agent host gate、djb2 十进制、本地 Computer Use gate 与 sidecar manifest、`LocalCatalogOnly`、Auto 隐藏、合并降级 | `cursor/services/analytics.rs`、`cursor/services/model_catalog.rs` |
 | 子代理完成 | header 兼容、结构校验、5 分钟去重、活跃流注入 / 重放 / 唤醒、跨 transport 转发与上下文注入重定向、状态回写 | `cursor/compile/*`、`cursor/conversation/*`、`cursor/checkpoint/*` |
 | MCP 大目录 | 根运行与子代理超过 8,000 tokens 时紧凑渲染（缺 `GetMcpTools` 的 mode 自动补工具定义）；规则去重；投影只保留最新 request-context | `cursor/compile/context.rs`、`cursor/compile/run.rs`、`cursor/prompting/compiler.rs`、`model/projection.rs`、`run/engine.rs` |
 | 模型上下文档位 | 默认 Context 档位跟随模型声明的上下文窗口（1M → `1m`，自定义窗口用数值）；规则内容重复去重 | `cursor/services/model_catalog.rs`、`cursor/compile/context.rs` |
@@ -201,7 +201,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.59
+  --version          → 输出 0.2.60
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -221,7 +221,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.59`。
+- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.60`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -267,6 +267,8 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 | `nal_agent_retries` | `true` | 保留上游已有的重试行为 |
 
 每个 gate 同时写入**字面名**与 **Statsig 哈希键**：workbench 先查字面名再查哈希键，Molten 只查哈希键；缺任意一条都会静默回落到上游值或默认值。
+
+本地回退还会在读到本机已安装的 Computer Use sidecar（`~/.cursor/computer-use-sidecar/installed.json` 的 `manifestUrl`，或 `CURSOR_BRIDGE_COMPUTER_USE_MANIFEST_URL` 覆盖）时追加 `local_computer_use=true` 与 `local_computer_use_sidecar_manifest` 动态配置（`darwin` / `win32.{x64,arm64}`），使自身没有真实 Cursor 账号的虚拟账号也能注册自带的 `cursor-computer-use` 扩展；没有 manifest 时 gate 保持关闭（见 4.21）。
 
 ### 3.2 djb2 修正
 
@@ -628,3 +630,13 @@ is_background =
 - **修复**：`turns.rs::ensure_turn` 在写入新 turn 的 `UserMessage` 前调用 `anchor_user_message_state`：字段为空时把 `CheckpointBuilder.base`（请求 `conversation_state`，本轮开始前状态）编码为 Blob，`BlobSynchronizer::persist` 经 `SetBlobArgs` 下发并写入 `conversation_state_blob_id`；锚点与 `UserMessage` Blob 附带 Blob edges（turns / root_prompt_messages_json / anchor）。新增 `warn_missing_state_anchor`：复用既有 turn（resume / 续写）时若其 `UserMessage` 缺 field 10 记录 warn 日志便于诊断。
 - **边界**：升级前的旧 turn 无 field 10，3.35.x 下编辑旧消息仍会失败（需新建会话）；新消息均带锚点。
 - **验证**：`tests/root_encoding.rs::user_message_anchors_pre_turn_state_for_history_edit_fast_path`（首轮锚点空 state；第二轮锚点 `turns == state.turns[..1]`、根消息与 pre-turn 一致、锚点 Blob 经 `SetBlobArgs` 下发）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 291 + bin 14 + 集成测试全部通过）。
+
+### 4.21 虚拟账号下本地 Computer Use 与账号切换接口（issue #56，0.2.60）
+
+- **需求**：未登录真实 Cursor 账号的虚拟账号（`cursor@ai.com`）能使用本地 Computer Use（操作电脑）；控制台支持虚拟账号免登录、真实账号 / 虚拟账号切换及真实账号备份恢复。
+- **本地 Statsig（`cursor/services/analytics.rs`）**：`local_response()` 在原有 6 个 gate 之上追加 `local_computer_use=true` 与 `local_computer_use_sidecar_manifest` 动态配置（字面名 + djb2 哈希键）：manifest URL 读取本机 `~/.cursor/computer-use-sidecar/installed.json` 的 `manifestUrl`（只接受 `https://downloads.cursor.com/computer-use-sidecar/` 前缀），`CURSOR_BRIDGE_COMPUTER_USE_MANIFEST_URL` 可覆盖；macOS 写 `darwin`，Windows 按架构写 `win32.{x64,arm64}`，其他平台不提供；没有 manifest 时 gate 保持关闭。`local_config()` 抽取为可复用函数。
+- **账号注入（`local_app/account.rs`）**：`inject_if_missing_at` 同时写 `cursor.accessToken`=虚拟令牌（避免残留的真实明文令牌被客户端回填到 `cursorAuth/accessToken`）与 `workbench.experiments.statsigBootstrap`=本地 bootstrap（workbench `_initFromCachedBootstrap` 启动时同步加载，首次启动在扩展激活前即可读到 `local_computer_use` gate）。
+- **账号管理接口（`local_app/account.rs` + `api/cursor/handlers.rs`）**：
+  - `GET /__byok-api__/account`：`mode`（`virtual` / `real` / `signedOut`）、`email`、`legacyRealToken`（`cursor.accessToken` 是否残留真实令牌）、`hasBackup` / `backupEmail` / `backupSavedAt`。
+  - `POST /__byok-api__/account/switch` `{ "mode": "virtual" | "real" }`：切虚拟账号前把 `cursorAuth/%`、`cursor.accessToken`、`workbench.experiments.statsigBootstrap` 备份到 `<data_dir>/account-backup.json`（0600；当前已是虚拟账号时不覆盖备份），写入 7 个虚拟账号字段 + `cursor.accessToken` + 本地 Statsig 缓存；`real` 从备份恢复全部原值并删除备份（无备份时删除虚拟字段回到未登录状态）。
+- **验证**：`analytics.rs` 3 项、`account.rs` 6 项新单测；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 300 + 集成测试）。真机（macOS，Cursor 3.36.4）：控制台 `GET /api/account` → `POST /api/account/switch {"mode":"virtual"}` → 重启客户端首次即 `local_computer_use gate on at activation`、sidecar `0.0.1030` 校验通过、`source="local"`；客户端将虚拟令牌加密为 `cursor-safe-storage:v1:`（347 字节），`cursor.accessToken` 保持虚拟令牌、无真实账号回写；切回 `real` 后恢复原密文（859）、原 JWT（413）与真实 Statsig 缓存，重启后 `source="upstream"`。

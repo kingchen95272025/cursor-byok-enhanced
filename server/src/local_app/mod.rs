@@ -1,5 +1,5 @@
 //! Exposes the local desktop application integration.
-mod account;
+pub mod account;
 mod agent_stream;
 mod ca;
 mod process;

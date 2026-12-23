@@ -4,7 +4,7 @@ use axum::{
     extract::{DefaultBodyLimit, Extension, State},
     http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode},
     routing::{get, post},
-    Router,
+    Json, Router,
 };
 use prost::Message;
 use tower_http::decompression::RequestDecompressionLayer;
@@ -29,6 +29,7 @@ use crate::{
         },
         transport::{TransportParent, TransportRegistry},
     },
+    local_app::account as local_account,
     Result,
 };
 
@@ -99,6 +100,8 @@ fn router_with_proxy(
     let free_entitlements = FreeEntitlementCache::default();
     Router::new()
         .route("/__byok-api__/healthz", get(health))
+        .route("/__byok-api__/account", get(account_status))
+        .route("/__byok-api__/account/switch", post(account_switch))
         .route("/agent.v1.AgentService/RunSSE", post(run_sse_handler))
         .route("/agent.v1.AgentService/RunPoll", post(run_poll_handler))
         .route("/aiserver.v1.BidiService/BidiAppend", post(bidi_handler))
@@ -240,6 +243,38 @@ fn router_with_proxy(
 
 async fn health() -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+/// Local account status for the bridge console: virtual account, real account
+/// or signed out, plus whether a real-account backup exists.
+async fn account_status() -> Result<Json<serde_json::Value>> {
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "account": local_account::status().await?,
+    })))
+}
+
+#[derive(serde::Deserialize)]
+struct AccountSwitchRequest {
+    mode: String,
+}
+
+/// Switches the Cursor state database between the virtual account and the
+/// backed up real account. The client reads its login state at startup, so the
+/// console tells the user to restart Grok Build (Cursor) afterwards.
+async fn account_switch(Json(body): Json<AccountSwitchRequest>) -> Result<Json<serde_json::Value>> {
+    let mode = body.mode.trim();
+    if !matches!(mode, "virtual" | "real") {
+        return Err(crate::Error::Config(format!(
+            "unknown account mode: {mode:?} (expected virtual or real)"
+        )));
+    }
+    let account = local_account::switch(mode).await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "account": account,
+        "restartRequired": true,
+    })))
 }
 
 /// `NetworkService/IsConnected` probe. Cursor's always-local extension checks

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.60 — 2026-12-23
+
+- **新增（issue #56：虚拟账号下启用本地 Computer Use；控制台虚拟账号 / 真实账号切换接口）**：
+  - **本地 Statsig（`cursor/services/analytics.rs`）**：`local_response()` 在原有 6 个 gate 之上追加 `local_computer_use=true` 与 `local_computer_use_sidecar_manifest` 动态配置（同时写入字面名与 djb2 哈希键）。manifest URL 读取本机 `~/.cursor/computer-use-sidecar/installed.json` 的 `manifestUrl`（仅接受 `https://downloads.cursor.com/computer-use-sidecar/` 前缀），`CURSOR_BRIDGE_COMPUTER_USE_MANIFEST_URL` 可覆盖；macOS 写 `darwin`、Windows 按架构写 `win32.{x64,arm64}`，其他平台不提供；未安装 sidecar 且无覆盖时 gate 保持关闭。`local_config()` 抽取为可复用函数。
+  - **账号注入（`local_app/account.rs`）**：注入虚拟账号时同时写 `cursor.accessToken`=虚拟令牌（避免残留的真实明文令牌被客户端回填到 `cursorAuth/accessToken`）与 `workbench.experiments.statsigBootstrap`=本地 bootstrap（workbench 启动时同步加载该缓存，首次启动在扩展激活前即可读到 `local_computer_use` gate）。
+  - **账号管理接口（`local_app/account.rs` + `api/cursor/handlers.rs`）**：
+    - `GET /__byok-api__/account`：返回 `mode`（`virtual` / `real` / `signedOut`）、`email`、`legacyRealToken`（`cursor.accessToken` 是否残留真实令牌）、`hasBackup` / `backupEmail` / `backupSavedAt`。
+    - `POST /__byok-api__/account/switch` `{ "mode": "virtual" | "real" }`：切虚拟账号前把 `cursorAuth/%`、`cursor.accessToken`、`workbench.experiments.statsigBootstrap` 备份到 `<data_dir>/account-backup.json`（0600；当前已虚拟时不覆盖备份），写入 7 个虚拟账号字段 + `cursor.accessToken` + 本地 Statsig 缓存；`real` 从备份恢复全部原值并删除备份（无备份时退出虚拟账号回到未登录态）。
+  - **测试**：`analytics.rs` 新增 3 项（gate/dynamic config 双键、installed.json 解析与非法 URL、平台分支）；`account.rs` 新增 6 项（状态判定、真实账号备份与恢复、备份权限 0600、重复切换不覆盖备份、无备份切换退出、未知模式拒绝）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 300 + 集成测试全部通过）。
+  - **验证（macOS / Cursor 3.36.4，隔离引擎 + 控制台 API + 真机客户端）**：隔离引擎上游 401 回退响应：有 `installed.json` 时含 `local_computer_use`（`2315951799`）与 manifest（`3324914073`），无 sidecar 时 gate 关闭且 `dynamic_configs` 为空，环境变量覆盖生效；真机：控制台切换虚拟账号（0600 备份 15 项 + 虚拟令牌 + 含 gate 的 Statsig 缓存）→ 重启 Cursor **首次启动**即 `local_computer_use gate on at activation`、sidecar `0.0.1030` 校验通过、`serving Cursor Statsig bootstrap source="local"`，客户端把虚拟令牌加密为 `cursor-safe-storage:v1:`（347 字节）且 `cursor.accessToken` 保持虚拟令牌（无真实账号回写）；切回真实账号恢复原密文（859）、原 JWT（413）与真实 Statsig 缓存，重启后 `source="upstream"`、Computer Use 日志正常。
+- 版本号升至 0.2.60。
+
 ## 0.2.59 — 2026-12-23
 
 - **修复（issue #59 复测：Cursor 3.35.19 下编辑已发送消息仍报 `turn N is not in the model prompt`）**：
