@@ -191,8 +191,14 @@ async fn background_completion_joins_the_active_run_instead_of_replacing_it() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     first_ready.notify_one();
 
-    second_run.await.unwrap();
+    let second_turn_ended = second_run.await.unwrap();
     first_run.await.unwrap();
+    // The completion joined the active run on another transport; its own
+    // stream must still end with an empty turn end (issue #45).
+    assert!(
+        second_turn_ended,
+        "joined completion must end its own stream with an empty turn end"
+    );
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
     let history = serde_json::to_string(&requests[1].history).unwrap();
@@ -240,11 +246,15 @@ async fn retrying_one_background_completion_reuses_its_runtime_message() {
 
     provider.push(stop_response("model-call-2", "followed up again"));
     let second = registry.get_or_create("completion-retry-2").await.unwrap();
-    drive_forwarded_completion(
+    let duplicate_turn_ended = drive_forwarded_completion(
         &second,
         completion_run("retry-child", "completion-retry-run-2", checkpoint),
     )
     .await;
+    assert!(
+        duplicate_turn_ended,
+        "duplicate completion stream must end with an empty turn end"
+    );
 
     let messages = store
         .load_current_messages(&cursor_server::model::ConversationId::new(
@@ -468,7 +478,10 @@ async fn drive_completion(
     )
 }
 
-async fn drive_forwarded_completion(handle: &TransportHandle, message: pb::AgentClientMessage) {
+async fn drive_forwarded_completion(
+    handle: &TransportHandle,
+    message: pb::AgentClientMessage,
+) -> bool {
     let mut output = handle.subscribe();
     handle
         .command(TransportCommand::Append {
@@ -478,6 +491,7 @@ async fn drive_forwarded_completion(handle: &TransportHandle, message: pb::Agent
         .await
         .unwrap();
     let mut append_seqno = 1;
+    let mut turn_ended = false;
     loop {
         let frame = tokio::time::timeout(std::time::Duration::from_secs(5), output.recv())
             .await
@@ -486,10 +500,18 @@ async fn drive_forwarded_completion(handle: &TransportHandle, message: pb::Agent
         let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
         if flags & connect::END_STREAM_FLAG != 0 {
             assert_eq!(payload.as_ref(), b"{}");
-            return;
+            return turn_ended;
         }
         let server = pb::AgentServerMessage::decode(payload).unwrap();
         match server.message {
+            Some(pb::agent_server_message::Message::InteractionUpdate(update))
+                if matches!(
+                    update.message,
+                    Some(pb::interaction_update::Message::TurnEnded(_))
+                ) =>
+            {
+                turn_ended = true;
+            }
             Some(pb::agent_server_message::Message::ExecServerMessage(exec)) => {
                 assert_eq!(exec.id, 0);
                 handle

@@ -204,16 +204,14 @@ impl ConversationRuntime {
                     }
                 };
                 match command {
-                    TransportCommand::FinishDuplicate => {
-                        // This transport carried nothing but a duplicate
-                        // completion; finish its stream normally.
-                        super::finish_success(&handle);
-                        break;
-                    }
-                    TransportCommand::FinishConsumed => {
+                    TransportCommand::FinishDuplicate | TransportCommand::FinishConsumed => {
                         // Stale / progress-only / duplicate background
                         // completion: close with an empty turn end so the
                         // client dequeues without starting a model turn.
+                        // Duplicate notifications need the same empty turn end
+                        // as consumed ones: the client treats a stream that
+                        // ends without `turnEnded` as a dropped connection and
+                        // keeps retrying the same notification (issue #45).
                         let _ = handle.emit(&crate::cursor::protocol::events::turn_ended(None));
                         super::finish_success(&handle);
                         break;
@@ -1645,9 +1643,11 @@ fn finish_transport(handle: &TransportHandle, finish: TransportFinish) {
     }
 }
 
-/// Ends a background completion stream whose notification was consumed
-/// without executing: an empty turn end lets the client settle/dequeue the
-/// notification, then the stream closes normally.
+/// Ends a background completion stream whose notification did not start a
+/// model turn on this transport (stale, duplicate, or joined another active
+/// run): an empty turn end lets the client settle the notification, then the
+/// stream closes normally. Without it the client treats the stream as a
+/// dropped connection and keeps retrying the same notification (issue #45).
 async fn finish_consumed_stream(handle: &TransportHandle, generation: u64) {
     let _ = handle.emit(&crate::cursor::protocol::events::turn_ended(None));
     let _ = handle
@@ -1724,14 +1724,9 @@ fn spawn_run_request(
                     tracing::info!(
                         request_id = handle.request_id(),
                         conversation_id = %dedup_conversation,
-                        "duplicate background completion run finished"
+                        "duplicate background completion run finished without execution"
                     );
-                    let _ = handle
-                        .command(TransportCommand::RunFinished {
-                            generation: generation.id,
-                            finish: RunFinish::Transport(TransportFinish::Success),
-                        })
-                        .await;
+                    finish_consumed_stream(&handle, generation.id).await;
                     return;
                 }
             }
@@ -1785,12 +1780,7 @@ fn spawn_run_request(
                         conversation_id = %completion_conversation_key,
                         "concurrent duplicate background completion claim rejected"
                     );
-                    let _ = handle
-                        .command(TransportCommand::RunFinished {
-                            generation: generation.id,
-                            finish: RunFinish::Transport(TransportFinish::Success),
-                        })
-                        .await;
+                    finish_consumed_stream(&handle, generation.id).await;
                     return;
                 }
                 completion_claims = Some(CompletionClaims::new(
@@ -1971,12 +1961,25 @@ fn spawn_run_request(
             match delivery {
                 CommandResult::Applied | CommandResult::Duplicate => {
                     if !generation.superseded.is_cancelled() {
-                        let _ = handle
-                            .command(TransportCommand::RunFinished {
-                                generation: generation.id,
-                                finish: RunFinish::Transport(TransportFinish::Success),
-                            })
-                            .await;
+                        // The completion joined the active run. This transport
+                        // still has to end its own client turn: a stream that
+                        // ends without `turnEnded` is retried by the client as a
+                        // dropped connection (issue #45), unless this transport
+                        // is the active run itself.
+                        let active = registry.active_transport(&prepared.conversation_id).await;
+                        let own_transport = active
+                            .as_ref()
+                            .is_some_and(|active| active.request_id() == handle.request_id());
+                        if own_transport {
+                            let _ = handle
+                                .command(TransportCommand::RunFinished {
+                                    generation: generation.id,
+                                    finish: RunFinish::Transport(TransportFinish::Success),
+                                })
+                                .await;
+                        } else {
+                            finish_consumed_stream(&handle, generation.id).await;
+                        }
                     }
                     return;
                 }
@@ -2000,12 +2003,7 @@ fn spawn_run_request(
                 }
                 CommandResult::StaleTarget => {
                     if !generation.superseded.is_cancelled() {
-                        let _ = handle
-                            .command(TransportCommand::RunFinished {
-                                generation: generation.id,
-                                finish: RunFinish::Transport(TransportFinish::Success),
-                            })
-                            .await;
+                        finish_consumed_stream(&handle, generation.id).await;
                     }
                     return;
                 }

@@ -1670,7 +1670,9 @@ async fn stale_background_completion_from_cancelled_generation_is_consumed_witho
     );
 
     // A resend of the consumed notification is acknowledged as a duplicate
-    // without another model call or tool dispatch.
+    // without another model call or tool dispatch. It must still carry an
+    // empty turn end: the client retries any stream that ends without
+    // `turnEnded` as a dropped connection (issue #45).
     let mut resend = Session::open(&registry, "stale-completion-b2").await;
     resend
         .send(background_shell_completion_request(
@@ -1679,10 +1681,36 @@ async fn stale_background_completion_from_cancelled_generation_is_consumed_witho
             "shell-bg-stale",
         ))
         .await;
-    let (payload, _turn_ended, exec_seen) = collect_until_end(&mut resend).await;
+    let (payload, turn_ended, exec_seen) = collect_until_end(&mut resend).await;
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
         serde_json::json!({})
+    );
+    assert!(
+        turn_ended,
+        "duplicate completion must also end with an empty turn end"
+    );
+    assert!(!exec_seen);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(provider.requests().len(), 1);
+
+    // Every later redelivery is still a duplicate and still ends cleanly.
+    let mut duplicate = Session::open(&registry, "stale-completion-b3").await;
+    duplicate
+        .send(background_shell_completion_request(
+            "conversation-gate",
+            "client-completion-b3",
+            "shell-bg-stale",
+        ))
+        .await;
+    let (payload, turn_ended, exec_seen) = collect_until_end(&mut duplicate).await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+        serde_json::json!({})
+    );
+    assert!(
+        turn_ended,
+        "repeated duplicate completion must end with an empty turn end"
     );
     assert!(!exec_seen);
     tokio::time::sleep(Duration::from_millis(100)).await;

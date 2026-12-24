@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.63 — 2026-12-24
+
+- **修复（issue #45 最新现场：重复投递的后台完成通知收流缺少空 `turnEnded`，客户端判传输掉线并持续重投）**：
+  - **根因**：Grok Build 3.36.4 的流适配层只把收到 `interactionUpdate.turnEnded` 的流当正常完成；流结束但没有 `turnEnded` 时抛 `Stream ended without turnEnded — connection likely dropped mid-stream`（`isTransport: true`），按传输错误指数退避重试同一通知。引擎此前只有 `stale` 分支（`FinishConsumed`）发空 `turn_ended(None)`；`duplicate` 分支（`FinishDuplicate`、`spawn_run_request` 全已接受 / 并发 claim 被拒 / 有效完成并入活跃 run / `StaleTarget`）直接结束流，导致客户端对同一完成通知反复重投，直到 5 分钟去重窗口（`BACKGROUND_COMPLETION_RETRY_WINDOW`）过期重新判 `stale` 才结束（与现场 `+343s` 回到 `stale` 一致），期间占用宿主 wakeup turn 队列并阻塞前台追问。
+  - **修复（`cursor/conversation/runtime.rs`）**：`FinishDuplicate` 与 `FinishConsumed` 合并为同一收流分支，均先发空 `turn_ended(None)` 再 `finish_success`；`spawn_run_request` 的 all-accepted 重复、并发 claim 被拒、有效完成并入活跃 run（且活跃 run 不在本 transport 上）与 `StaleTarget` 收流统一走 `finish_consumed_stream`（空 `turnEnded` + `RunFinished Success`）。`handlers.rs` 的 `only_duplicate` 判定与日志字段保持不变，便于对照日志。
+  - **测试**：`tests/resume_and_cancel.rs` 的 duplicate resend 断言改为必须带空 `turnEnded`，并追加第二次重复投递（仍为 duplicate、仍空 `turnEnded`）；`tests/conversation_delivery.rs` 的「并入活跃 run」「重复完成」两个用例断言自身流以空 `turnEnded` 收尾。`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（28 个套件 472 项通过）。
+- 版本号升至 0.2.63。
+
 ## 0.2.62 — 2026-12-24
 
 - **新增（控制台「模型」卡片 Fast 默认预设）**：

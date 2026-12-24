@@ -6,6 +6,7 @@
 
 | 角色 | 位置 | 权限 | 职责 |
 |---|---|---|---|
+| `0.2.63` | `0.3.23` | issue #45 最新现场：background completion 的 duplicate 收流（`FinishDuplicate`、all-accepted / claim 被拒 / 并入活跃 run / `StaleTarget`）统一补发空 `turn_ended(None)` 再结束流，避免客户端把无 `turnEnded` 的流当传输掉线持续重投 |
 | `0.2.62` | `0.3.22` | 控制台「模型」卡片：模型显示名改名、Fast 默认预设（`preset_fast` / 迁移 0014）、显示名快速填入默认值；目录默认变体支持 Fast，显式请求参数优先，目录重建保留/清除预设 |
 | `0.2.61` | `0.3.21` | issue #61：`Store::put_blob` 跳过指向本地缺失 Blob 的 `blob_edges`（聚合 warn），修复恢复历史会话发送新消息时 checkpoint 发布报 SQLite 787 外键失败；`put_blob_tx` 错误文案带表名与 parent/child/field 上下文 |
 | `0.2.60` | `0.3.20` | issue #56 + 控制台虚拟账号：本地 Statsig 回退追加 `local_computer_use` gate（读到已安装 sidecar manifest 时开启）与 `local_computer_use_sidecar_manifest` 动态配置；账号注入写 `cursor.accessToken` 与 `workbench.experiments.statsigBootstrap` 缓存；新增 `/__byok-api__/account` 状态/切换接口（虚拟账号 ↔ 真实账号备份恢复） |
@@ -25,7 +26,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.62`，发布标签 `engine-0.2.62`
+- 当前引擎版本：`0.2.63`，发布标签 `engine-0.2.63`
 
 ## 二、独立使用与发布
 
@@ -69,9 +70,9 @@ cargo test -p cursor-server
 3. 提交后打注解标签并推送：
 
 ```sh
-git tag -a engine-0.2.62 -m "cursor-byok-enhanced engine 0.2.62"
+git tag -a engine-0.2.63 -m "cursor-byok-enhanced engine 0.2.63"
 git push origin main
-git push origin engine-0.2.62
+git push origin engine-0.2.63
 ```
 
 ### 3. 升级下游插件

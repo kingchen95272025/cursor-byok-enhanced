@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.62**，对应插件 `0.3.22`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.63**，对应插件 `0.3.23`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -201,7 +201,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.62
+  --version          → 输出 0.2.63
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -221,7 +221,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.62`。
+- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.63`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -657,3 +657,10 @@ is_background =
 - **请求解析（`cursor/compile/model.rs`、`model/configuration.rs`）**：`ModelSpec` 增加 `latency_explicit`，Cursor 请求显式携带 `fast` 参数（含 `fast=false`）时不被预设覆盖；未携带时 `ModelConfig::configure()` 才应用 `preset_fast`。
 - **存储（`store/models.rs`、`migrations/0014_model_preset_fast.sql`）**：`model_configs` 增加 `preset_fast` 列；`replace_bridge_models` 目录重建时保留未携带的既有 Fast 预设、空串清除、有值写入。
 - **验证**：`model_catalog` 默认变体与非法值回退用例、`configuration` 预设填充/请求优先用例、`compile/model.rs` 显式 fast 追踪用例、`bin` 目录透传/旧插件兼容用例、`store` 重建保留/清除/覆盖用例；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 303 + bin 14 + 集成测试）。
+
+### 4.24 后台完成重复投递收流补空 turnEnded（issue #45，0.2.63）
+
+- **现象**：旧轮次后台工具完成通知重复投递时，引擎对 `duplicate` 判定直接关闭流；客户端（Grok Build 3.36.4 `@anysphere/agent-client`）只把收到 `interactionUpdate.turnEnded` 的流当正常完成，其他情况抛 `Stream ended without turnEnded — connection likely dropped mid-stream`（`isTransport: true`）并按传输错误指数退避重投，直到 5 分钟去重窗口（`BACKGROUND_COMPLETION_RETRY_WINDOW`）过期重新判 `stale` 才结束；重投期间宿主 wakeup turn 占住 turn 队列，前台追问被延迟（`host turnStarted event mismatched turnId`）。
+- **根因**：0.2.51 只为 `stale`（`FinishConsumed`）补了空 `turn_ended(None)`；`FinishDuplicate`（`runtime.rs`）及 `spawn_run_request` 的「全已接受」「并发 claim 被拒」「有效完成并入活跃 run」「`StaleTarget`」收流分支都只 `RunFinished Success` / `finish_success`，不发 `turnEnded`。
+- **修复（`cursor/conversation/runtime.rs`）**：`FinishDuplicate` 与 `FinishConsumed` 合并为同一收流分支，均先发空 `turn_ended(None)` 再 `finish_success`；`spawn_run_request` 的 all-accepted、并发 claim 被拒、并入活跃 run（活跃 run 不在本 transport 时）与 `StaleTarget` 统一改用 `finish_consumed_stream`（空 `turnEnded` + `RunFinished Success`）。`handlers.rs` 的 `only_duplicate` 判定与 `duplicate_completion` / `consumed_completion` trace 字段保持不变。
+- **验证**：`tests/resume_and_cancel.rs`（duplicate resend 与二次重复投递均断言空 `turnEnded`）；`tests/conversation_delivery.rs`（并入活跃 run、重复完成用例断言自身流以空 `turnEnded` 收尾）；协议 harness（真实 TLS/HTTP2/Connect 帧）三轮投递 stale → duplicate → duplicate 每轮均 `turnEnded`、0 模型调用；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（28 套件 472 项通过）。
