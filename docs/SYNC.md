@@ -6,6 +6,7 @@
 
 | 角色 | 位置 | 权限 | 职责 |
 |---|---|---|---|
+| `0.2.64` | `0.3.29` | issue #64：BootstrapStatsig 上游响应按 `Content-Encoding` / `Connect-Content-Encoding`（gzip/deflate/br/zstd）解压后再解码、2xx 解码失败重试上游一次，失败日志带响应状态/编码/前 24 字节 hex 摘要；local 回退保留最近一次上游的 `molten_agents_window` / `molten_agents_window_open_beta` 门控（`statsig-gate-memory.json`），避免回退时客户端被踢回旧 Agents Window。issue #63：后台 Shell 完成提示语条件化（仅结果改变结论/解除阻塞/需用户操作时通知，`status=error` 仍须告知失败），新增 A + 两次 Steer 追问 + 背景完成时序/上下文/turn 归属回归测试；新增 `GET /__byok-api__/runs` 返回活跃 generation 数（供桥接空闲时修复 daemon 代理环境） |
 | `0.2.63` | `0.3.23` | issue #45 最新现场：background completion 的 duplicate 收流（`FinishDuplicate`、all-accepted / claim 被拒 / 并入活跃 run / `StaleTarget`）统一补发空 `turn_ended(None)` 再结束流，避免客户端把无 `turnEnded` 的流当传输掉线持续重投 |
 | `0.2.62` | `0.3.22` | 控制台「模型」卡片：模型显示名改名、Fast 默认预设（`preset_fast` / 迁移 0014）、显示名快速填入默认值；目录默认变体支持 Fast，显式请求参数优先，目录重建保留/清除预设 |
 | `0.2.61` | `0.3.21` | issue #61：`Store::put_blob` 跳过指向本地缺失 Blob 的 `blob_edges`（聚合 warn），修复恢复历史会话发送新消息时 checkpoint 发布报 SQLite 787 外键失败；`put_blob_tx` 错误文案带表名与 parent/child/field 上下文 |
@@ -26,7 +27,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.63`，发布标签 `engine-0.2.63`
+- 当前引擎版本：`0.2.64`，发布标签 `engine-0.2.64`
 
 ## 二、独立使用与发布
 
@@ -70,9 +71,9 @@ cargo test -p cursor-server
 3. 提交后打注解标签并推送：
 
 ```sh
-git tag -a engine-0.2.63 -m "cursor-byok-enhanced engine 0.2.63"
+git tag -a engine-0.2.64 -m "cursor-byok-enhanced engine 0.2.64"
 git push origin main
-git push origin engine-0.2.63
+git push origin engine-0.2.64
 ```
 
 ### 3. 升级下游插件

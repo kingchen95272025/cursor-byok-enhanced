@@ -7,19 +7,22 @@ mod fixtures;
 use std::{collections::HashMap, sync::Arc};
 
 use cursor_server::{
+    api::cursor,
     cursor::{
         prompting::{PromptAssets, PromptCompiler},
         protocol::connect,
         protocol::proto::agent::v1 as pb,
         TransportCommand, TransportHandle, TransportRegistry,
     },
-    model::{ContentPart, MessageContent, ProjectedContent, Role},
+    model::{ContentPart, MessageContent, ProjectedContent, ProjectedMessage, Role},
+    network::NetworkClients,
     provider::{FinishReason, ModelEvent},
 };
 use prost::Message;
 
 const FOLLOW_UP: &str = "Perform any necessary follow-up actions in response to the subagent completion above. If no follow-up work is needed, no further action is required. If you mention an agent or subagent in your response, link it with the `[Name](id)` Don't use generic label such as `[agent]`, `[worker]`, or `[subagent]`.";
-const SHELL_FOLLOW_UP: &str = "Briefly inform the user about the task result and perform any follow-up actions (if needed). If there's no follow-ups needed, don't explicitly say that.";
+const SHELL_FOLLOW_UP: &str = "Only notify the user about the background shell task result if it changes your conclusions, unblocks further work, or requires user action. If the task ended as expected without affecting the conversation, do not reply to this notification and do not restate the result. Perform any follow-up actions the result requires.";
+const SHELL_FOLLOW_UP_FAILED: &str = "The background shell task failed. Briefly inform the user about the failure and perform any follow-up actions (if needed).";
 
 #[tokio::test]
 async fn background_subagent_completion_starts_a_simulated_parent_turn() {
@@ -330,6 +333,7 @@ async fn background_shell_completion_wakes_the_parent_with_the_captured_notifica
     assert!(text.contains("detail: terminated_by_user"));
     assert!(text.contains("output_path: /tmp/977679.txt"));
     assert!(text.contains(SHELL_FOLLOW_UP));
+    assert!(!text.contains("Briefly inform"));
     assert!(text.starts_with("<timestamp>"));
     assert!(!text.contains("You are still in **Agent Mode**"));
     assert!(text.find("<system_notification>").unwrap() < text.find("<user_query>").unwrap());
@@ -660,6 +664,18 @@ fn completion_run_full(
 fn shell_completion_run(
     conversation_state: pb::ConversationStateStructure,
 ) -> pb::AgentClientMessage {
+    shell_completion_run_for(
+        "parent-conversation",
+        pb::BackgroundTaskStatus::Aborted,
+        conversation_state,
+    )
+}
+
+fn shell_completion_run_for(
+    conversation_id: &str,
+    status: pb::BackgroundTaskStatus,
+    conversation_state: pb::ConversationStateStructure,
+) -> pb::AgentClientMessage {
     pb::AgentClientMessage {
         message: Some(pb::agent_client_message::Message::RunRequest(
             pb::AgentRunRequest {
@@ -670,7 +686,7 @@ fn shell_completion_run(
                                 completions: vec![pb::BackgroundTaskCompletion {
                                     task_id: "977679".into(),
                                     kind: pb::BackgroundTaskKind::Shell as i32,
-                                    status: pb::BackgroundTaskStatus::Aborted as i32,
+                                    status: status as i32,
                                     title: "Start Python HTTP server on 9000".into(),
                                     detail: Some("terminated_by_user".into()),
                                     output_path: Some("/tmp/977679.txt".into()),
@@ -683,7 +699,7 @@ fn shell_completion_run(
                     ),
                     ..Default::default()
                 }),
-                conversation_id: Some("parent-conversation".into()),
+                conversation_id: Some(conversation_id.into()),
                 requested_model: Some(pb::RequestedModel {
                     model_id: "test-model".into(),
                     ..Default::default()
@@ -719,4 +735,604 @@ fn kv_ack(id: u32) -> pb::AgentClientMessage {
             },
         )),
     }
+}
+
+#[tokio::test]
+async fn failed_background_shell_completion_still_asks_to_inform_the_user() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(stop_response(
+        "shell-error-wakeup",
+        "The background job failed.",
+    ));
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store,
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+    let handle = registry.get_or_create("shell-error-request").await.unwrap();
+    drive_completion(
+        &handle,
+        shell_completion_run_for(
+            "parent-conversation",
+            pb::BackgroundTaskStatus::Error,
+            pb::ConversationStateStructure {
+                mode: Some(pb::AgentMode::Agent as i32),
+                ..Default::default()
+            },
+        ),
+    )
+    .await;
+
+    let requests = provider.requests();
+    let [runtime] = requests[0].history.as_slice() else {
+        panic!("Shell completion Run must add exactly one runtime message")
+    };
+    let ProjectedContent::Parts(parts) = &runtime.content else {
+        panic!("Shell completion context must be text")
+    };
+    let [ContentPart::Text { text }] = parts.as_slice() else {
+        panic!("Shell completion context must have one text part")
+    };
+    assert!(text.contains("status: error"));
+    assert!(text.contains(SHELL_FOLLOW_UP_FAILED));
+    assert!(text.contains("inform the user about the failure"));
+}
+
+/// Issue #63: a run interrupted twice by injected follow-ups, then completed,
+/// and a background Shell completion arriving afterwards. The engine must
+/// emit `queued -> delivered -> user_message_appended` per injection in order,
+/// put both follow-ups at the tail of the interrupted run's model context, and
+/// append the completion after the conclusion in the next run.
+#[tokio::test]
+async fn steer_followups_then_background_shell_completion_keeps_order() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push_pending(); // A call 1, interrupted by U1
+    provider.push_pending(); // A call 2, interrupted by U2
+    provider.push(stop_response("steer-model-call-3", "final conclusion"));
+    provider.push(stop_response(
+        "completion-model-call-4",
+        "background follow-up",
+    ));
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+    let handle = registry.get_or_create("steer-request").await.unwrap();
+    let mut output = handle.subscribe();
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(user_run(
+                "steer-request",
+                "steer-conversation",
+                "start the background server",
+                "a-user",
+            )),
+        })
+        .await
+        .unwrap();
+    let mut append_seqno = 1;
+    let mut events = Vec::new();
+    let mut blobs: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut state: Option<pb::ConversationStateStructure> = None;
+    wait_for_provider_requests(
+        &provider,
+        1,
+        &handle,
+        &mut output,
+        &mut append_seqno,
+        &mut events,
+        &mut blobs,
+        &mut state,
+    )
+    .await;
+    append_client_message(
+        &handle,
+        &mut append_seqno,
+        inject_followup("inject-u1", "steer-request", "first follow-up", "u1"),
+    )
+    .await;
+    wait_for_provider_requests(
+        &provider,
+        2,
+        &handle,
+        &mut output,
+        &mut append_seqno,
+        &mut events,
+        &mut blobs,
+        &mut state,
+    )
+    .await;
+    append_client_message(
+        &handle,
+        &mut append_seqno,
+        inject_followup("inject-u2", "steer-request", "second follow-up", "u2"),
+    )
+    .await;
+
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .expect("RunSSE closed before EndStream");
+        if !consume_run_frame(
+            &handle,
+            &mut append_seqno,
+            &frame,
+            &mut events,
+            &mut blobs,
+            &mut state,
+        )
+        .await
+        {
+            break;
+        }
+    }
+
+    assert_eq!(
+        events,
+        [
+            "queued:inject-u1",
+            "delivered:inject-u1:inject-u1",
+            "appended:u1:first follow-up",
+            "queued:inject-u2",
+            "delivered:inject-u2:inject-u2",
+            "appended:u2:second follow-up",
+            "delta:final conclusion",
+        ]
+    );
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3, "A must have used three model calls");
+    let ids = |index: usize| {
+        requests[index]
+            .history
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect::<Vec<_>>()
+    };
+    let after_u1 = ids(1);
+    assert_eq!(
+        after_u1.last().copied(),
+        Some("runtime:inject-context:inject-u1"),
+        "the first follow-up must be the trailing message of A's interrupted context"
+    );
+    let after_u2 = ids(2);
+    assert_eq!(
+        &after_u2[after_u2.len() - 2..],
+        [
+            "runtime:inject-context:inject-u1",
+            "runtime:inject-context:inject-u2"
+        ],
+        "both follow-ups must trail A's last model call in order"
+    );
+
+    let a_state = state.expect("A settled checkpoint");
+    assert_eq!(
+        a_state.turns.len(),
+        1,
+        "steer follow-ups stay inside A's turn"
+    );
+    let a_turn = decode_turn(&blobs, &a_state.turns[0]);
+    let a_user = decode_user_message(&blobs, &a_turn.user_message);
+    assert_eq!(a_user.message_id, "a-user");
+    assert!(!a_turn.steps.is_empty(), "A's conclusion must be a step");
+
+    let completion = registry
+        .get_or_create("steer-completion-request")
+        .await
+        .unwrap();
+    let (completion_state, completion_blobs) = drive_completion(
+        &completion,
+        shell_completion_run_for(
+            "steer-conversation",
+            pb::BackgroundTaskStatus::Aborted,
+            a_state.clone(),
+        ),
+    )
+    .await;
+    blobs.extend(completion_blobs);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4, "the completion must run one model call");
+    let history = &requests[3].history;
+    let position = |predicate: &dyn Fn(&ProjectedMessage) -> bool| {
+        history
+            .iter()
+            .position(predicate)
+            .unwrap_or_else(|| panic!("message missing from completion context"))
+    };
+    let u1 = position(&|message| message.message_id == "runtime:inject-context:inject-u1");
+    let u2 = position(&|message| message.message_id == "runtime:inject-context:inject-u2");
+    let conclusion = position(&|message| message_text(message).contains("final conclusion"));
+    let completion_runtime = position(&|message| {
+        message
+            .message_id
+            .starts_with("runtime:background-completed:")
+    });
+    assert!(
+        u1 < u2 && u2 < conclusion && conclusion < completion_runtime,
+        "completion context must keep follow-ups, conclusion, then the runtime notification"
+    );
+    assert_eq!(
+        completion_runtime,
+        history.len() - 1,
+        "the background completion message must be the trailing message"
+    );
+    let completion_text = message_text(&history[completion_runtime]);
+    assert!(completion_text.contains("status: aborted"));
+    assert!(completion_text.contains(SHELL_FOLLOW_UP));
+    assert!(!completion_text.contains("Briefly inform"));
+
+    assert_eq!(
+        completion_state.turns.len(),
+        2,
+        "the completion must append its own simulated turn"
+    );
+    let first = decode_turn(&blobs, &completion_state.turns[0]);
+    let first_user = decode_user_message(&blobs, &first.user_message);
+    assert_eq!(first_user.message_id, "a-user");
+    let second = decode_turn(&blobs, &completion_state.turns[1]);
+    let second_user = decode_user_message(&blobs, &second.user_message);
+    assert_eq!(second_user.is_simulated_msg, Some(true));
+    assert_eq!(
+        second_user.simulated_msg_reason,
+        Some(pb::SimulatedMsgReason::BackgroundTaskCompletion as i32)
+    );
+    assert!(second_user.message_id.starts_with("background-completed:"));
+    assert!(second_user.text.contains(SHELL_FOLLOW_UP));
+}
+
+fn user_run(
+    request_id: &str,
+    conversation_id: &str,
+    text: &str,
+    message_id: &str,
+) -> pb::AgentClientMessage {
+    pb::AgentClientMessage {
+        message: Some(pb::agent_client_message::Message::RunRequest(
+            pb::AgentRunRequest {
+                action: Some(pb::ConversationAction {
+                    action: Some(pb::conversation_action::Action::UserMessageAction(
+                        pb::UserMessageAction {
+                            user_message: Some(pb::UserMessage {
+                                text: text.into(),
+                                message_id: message_id.into(),
+                                mode: pb::AgentMode::Agent as i32,
+                                ..Default::default()
+                            }),
+                            request_context: Some(pb::RequestContext::default()),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                }),
+                conversation_id: Some(conversation_id.into()),
+                requested_model: Some(pb::RequestedModel {
+                    model_id: "test-model".into(),
+                    ..Default::default()
+                }),
+                run_id: Some(request_id.into()),
+                ..Default::default()
+            },
+        )),
+    }
+}
+
+fn inject_followup(
+    injection_id: &str,
+    expected_run_id: &str,
+    text: &str,
+    message_id: &str,
+) -> pb::AgentClientMessage {
+    pb::AgentClientMessage {
+        message: Some(pb::agent_client_message::Message::ConversationAction(
+            pb::ConversationAction {
+                action: Some(pb::conversation_action::Action::InjectContextAction(
+                    pb::InjectContextAction {
+                        injection_id: injection_id.into(),
+                        expected_run_id: expected_run_id.into(),
+                        payload: Some(pb::inject_context_action::Payload::UserContext(
+                            pb::UserContextInjection {
+                                user_message: Some(pb::UserMessage {
+                                    text: text.into(),
+                                    message_id: message_id.into(),
+                                    mode: pb::AgentMode::Agent as i32,
+                                    ..Default::default()
+                                }),
+                                request_context: Some(pb::RequestContext::default()),
+                            },
+                        )),
+                    },
+                )),
+                ..Default::default()
+            },
+        )),
+    }
+}
+
+async fn append_client_message(
+    handle: &TransportHandle,
+    append_seqno: &mut i64,
+    message: pb::AgentClientMessage,
+) {
+    handle
+        .command(TransportCommand::Append {
+            seqno: *append_seqno,
+            message: Box::new(message),
+        })
+        .await
+        .unwrap();
+    *append_seqno += 1;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_provider_requests(
+    provider: &fake_provider::FakeProvider,
+    expected: usize,
+    handle: &TransportHandle,
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>,
+    append_seqno: &mut i64,
+    events: &mut Vec<String>,
+    blobs: &mut HashMap<Vec<u8>, Vec<u8>>,
+    state: &mut Option<pb::ConversationStateStructure>,
+) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while provider.requests().len() < expected {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "provider request {expected} did not start"
+        );
+        if let Ok(Some(frame)) =
+            tokio::time::timeout(std::time::Duration::from_millis(20), output.recv()).await
+        {
+            assert!(
+                consume_run_frame(handle, append_seqno, &frame, events, blobs, state).await,
+                "RunSSE ended before provider request {expected}"
+            );
+        }
+    }
+}
+
+async fn consume_run_frame(
+    handle: &TransportHandle,
+    append_seqno: &mut i64,
+    frame: &[u8],
+    events: &mut Vec<String>,
+    blobs: &mut HashMap<Vec<u8>, Vec<u8>>,
+    state: &mut Option<pb::ConversationStateStructure>,
+) -> bool {
+    let (flags, payload) = connect::decode_frames(frame).unwrap().pop().unwrap();
+    if flags & connect::END_STREAM_FLAG != 0 {
+        assert_eq!(payload.as_ref(), b"{}");
+        return false;
+    }
+    let server = pb::AgentServerMessage::decode(payload).unwrap();
+    match server.message {
+        Some(pb::agent_server_message::Message::InteractionUpdate(update)) => {
+            match update.message {
+                Some(pb::interaction_update::Message::ContextInjectionState(update)) => {
+                    match update.state.and_then(|state| state.state) {
+                        Some(pb::context_injection_state::State::Queued(_)) => {
+                            events.push(format!("queued:{}", update.injection_id));
+                        }
+                        Some(pb::context_injection_state::State::Delivered(delivered)) => {
+                            events.push(format!(
+                                "delivered:{}:{}",
+                                update.injection_id, delivered.delivery_batch_id
+                            ));
+                        }
+                        Some(pb::context_injection_state::State::Rejected(rejected)) => {
+                            panic!("injection rejected: {}", rejected.reason);
+                        }
+                        _ => {}
+                    }
+                }
+                Some(pb::interaction_update::Message::UserMessageAppended(update)) => {
+                    let user = update.user_message.expect("appended user message");
+                    events.push(format!("appended:{}:{}", user.message_id, user.text));
+                }
+                Some(pb::interaction_update::Message::TextDelta(delta))
+                    if !delta.text.is_empty() =>
+                {
+                    events.push(format!("delta:{}", delta.text));
+                }
+                _ => {}
+            }
+        }
+        Some(pb::agent_server_message::Message::KvServerMessage(kv)) => {
+            if let Some(pb::kv_server_message::Message::SetBlobArgs(set)) = &kv.message {
+                blobs.insert(set.blob_id.clone(), set.blob_data.clone());
+            }
+        }
+        Some(pb::agent_server_message::Message::ConversationCheckpointUpdate(update))
+            if update.pending_tool_calls.is_empty() =>
+        {
+            *state = Some(update);
+        }
+        _ => {}
+    }
+    acknowledge_kv(handle, append_seqno, frame).await;
+    true
+}
+
+async fn acknowledge_kv(handle: &TransportHandle, append_seqno: &mut i64, frame: &[u8]) {
+    let (flags, payload) = connect::decode_frames(frame).unwrap().pop().unwrap();
+    if flags & connect::END_STREAM_FLAG != 0 {
+        return;
+    }
+    let server = pb::AgentServerMessage::decode(payload).unwrap();
+    if let Some(pb::agent_server_message::Message::KvServerMessage(kv)) = server.message {
+        handle
+            .command(TransportCommand::Append {
+                seqno: *append_seqno,
+                message: Box::new(kv_ack(kv.id)),
+            })
+            .await
+            .unwrap();
+        *append_seqno += 1;
+    }
+}
+
+fn decode_turn(
+    blobs: &HashMap<Vec<u8>, Vec<u8>>,
+    raw: &[u8],
+) -> pb::AgentConversationTurnStructure {
+    let wrapper = pb::ConversationTurnStructure::decode(
+        blobs
+            .get(raw)
+            .unwrap_or_else(|| panic!("missing turn blob {}", hex::encode(raw)))
+            .as_slice(),
+    )
+    .unwrap();
+    let Some(pb::conversation_turn_structure::Turn::AgentConversationTurn(turn)) = wrapper.turn
+    else {
+        panic!("expected agent conversation turn");
+    };
+    turn
+}
+
+fn decode_user_message(blobs: &HashMap<Vec<u8>, Vec<u8>>, raw: &[u8]) -> pb::UserMessage {
+    pb::UserMessage::decode(
+        blobs
+            .get(raw)
+            .unwrap_or_else(|| panic!("missing user message blob {}", hex::encode(raw)))
+            .as_slice(),
+    )
+    .unwrap()
+}
+
+fn message_text(message: &ProjectedMessage) -> String {
+    match &message.content {
+        ProjectedContent::Parts(parts) => parts
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        ProjectedContent::Assistant { text, .. } => text.clone(),
+        _ => String::new(),
+    }
+}
+
+#[tokio::test]
+async fn active_runs_endpoint_reports_running_generations() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    let ready = provider.push_gated(stop_response("runs-model-call", "done"));
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let clients = NetworkClients::new(store.clone());
+    let registry = TransportRegistry::new(
+        store,
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+    let app = cursor::router(registry.clone(), clients).unwrap();
+    let handle = registry.get_or_create("runs-request").await.unwrap();
+    let mut output = handle.subscribe();
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(user_run(
+                "runs-request",
+                "runs-conversation",
+                "hello",
+                "runs-user",
+            )),
+        })
+        .await
+        .unwrap();
+    let mut append_seqno = 1;
+    let mut events = Vec::new();
+    let mut blobs: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut state = None;
+    wait_for_provider_requests(
+        &provider,
+        1,
+        &handle,
+        &mut output,
+        &mut append_seqno,
+        &mut events,
+        &mut blobs,
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        get_active_runs(app.clone()).await,
+        1,
+        "a generation waiting on the provider must be reported active"
+    );
+
+    ready.notify_one();
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .expect("RunSSE closed before EndStream");
+        if !consume_run_frame(
+            &handle,
+            &mut append_seqno,
+            &frame,
+            &mut events,
+            &mut blobs,
+            &mut state,
+        )
+        .await
+        {
+            break;
+        }
+    }
+
+    let mut active = 1;
+    for _ in 0..40 {
+        active = get_active_runs(app.clone()).await;
+        if active == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        active, 0,
+        "a completed generation must stop counting as active"
+    );
+}
+
+async fn get_active_runs(app: axum::Router) -> u64 {
+    use tower::ServiceExt;
+    let response = app
+        .oneshot(
+            axum::http::Request::get("/__byok-api__/runs")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    json["active"].as_u64().expect("active run count")
 }

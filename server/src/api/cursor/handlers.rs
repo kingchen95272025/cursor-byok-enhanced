@@ -100,6 +100,7 @@ fn router_with_proxy(
     let free_entitlements = FreeEntitlementCache::default();
     Router::new()
         .route("/__byok-api__/healthz", get(health))
+        .route("/__byok-api__/runs", get(active_runs))
         .route("/__byok-api__/account", get(account_status))
         .route("/__byok-api__/account/switch", post(account_switch))
         .route("/agent.v1.AgentService/RunSSE", post(run_sse_handler))
@@ -243,6 +244,15 @@ fn router_with_proxy(
 
 async fn health() -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+/// Active generation count for the bridge console: an idle client (0) can be
+/// restarted to repair the Agents Window proxy environment without cutting a
+/// running turn.
+async fn active_runs(State(registry): State<TransportRegistry>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "active": registry.conversations().active_run_count().await
+    }))
 }
 
 /// Local account status for the bridge console: virtual account, real account

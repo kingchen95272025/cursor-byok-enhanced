@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.64 — 2026-12-25
+
+- **修复（issue #64：BootstrapStatsig 偶发回退 local 缺少 Molten 门控，导致客户端反复切回旧 Agents Window 并“隐藏”新建会话）**：
+  - **根因**：`/aiserver.v1.AnalyticsService/BootstrapStatsig` 上游偶发返回 2xx 但响应体不是合法 protobuf（本机 engine.log 复现 3 次：`unexpected end group tag` / `invalid wire type value: 6`），`patch_upstream` 解码失败后回退 `local_response()`；local bootstrap 的 `feature_gates` 缺少账号级 `molten_agents_window`（djb2 `754718933`）与 `molten_agents_window_open_beta`（`2020266971`），客户端 `cursor.agentsWindow.gateMirror` 被翻成 `gate=false / openBeta=false`，窗口切回内置 Agents Window（`host-native` 会话不可见），下一次上游成功恢复 `true` 时触发 `[AgentsWindowSwitch]` 重启按钮循环。
+  - **修复（`cursor/services/analytics.rs`）**：
+    - 上游响应按 `Content-Encoding` / `Connect-Content-Encoding` 解压（gzip/x-gzip、deflate（zlib 优先，回退 raw）、br、zstd；逗号分隔多层编码逆序解压）后再解 unary payload，解压后移除响应压缩头并重写 body；`server/Cargo.toml` 直接依赖 `brotli = "8"`、`zstd = "0.13"`（均已在 Cargo.lock 依赖树内，不新增编译单元）。
+    - 上游 2xx 但解码失败时以相同 headers + body 重试上游一次，仍失败才回退 local；失败日志附带响应 `status`、`content-type`、`content-encoding`、`connect-content-encoding`、`body_len` 与前 24 字节 hex 摘要（不含正文）。
+    - `patch_upstream` 成功时把上游 Molten 两个 gate 的值（canonical/hashed 键兼容读取）写入 `<data_dir>/statsig-gate-memory.json`（仅值变化时原子写）；`local_config_at` 读取缓存并以 canonical + hashed 双键 `set_gate`，无缓存（虚拟账号 / 首次启动）保持原样不注入，上游报告 `false` 时缓存同步更新。
+  - **测试**：`analytics.rs` 新增 5 项单测（gate canonical/hashed 读取、gate memory 往返与双键写入、缺失值/损坏文件容错、gzip/x-gzip/deflate/br/zstd/identity 与 `connect-content-encoding` 解压、响应摘要）并补 molten djb2 键断言；`tests/statsig_bootstrap.rs` 集成测试覆盖正常上游写入缓存、坏响应重试一次成功、连续坏响应回退 local 保留 molten、gzip 上游响应解压、无缓存不注入、上游 `false` 覆盖缓存。`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿。
+- **修复（issue #63：后台 Shell 结束通知强制模型额外回复；Steer 追问顺序回归）**：
+  - **根因**：`compile/insert_messages.rs` 的 `SHELL_FOLLOW_UP` 固定要求 “Briefly inform the user about the task result”，与 `<system_notification>` 的 “If you were already aware, ignore this notification” 冲突；纯 Shell 完成（success / aborted / error）都拼上该 `<user_query>`，导致每次后台 Shell 结束（如 SIGTERM 终止）都触发一条只解释终止的回复。steer 追问（`InjectContextAction`）的排序经回归测试确认引擎侧无缺陷：`queued → delivered → user_message_appended` 按 injection 顺序发出，A 的模型上下文末两项为 U1/U2，B 的上下文顺序为 U1 → U2 → A 结论 → `runtime:background-completed`，checkpoint turns 归属 `[A turn, B simulated turn]`；官方转发路径的同一提示冲突来自客户端自有文本，桥接只做透传。
+  - **修复（`cursor/compile/insert_messages.rs`）**：`SHELL_FOLLOW_UP` 改为条件式（仅在结果改变结论、解除阻塞或需要用户操作时通知；无关终止不回复、不复述结果）；新增 `SHELL_FOLLOW_UP_FAILED`，任一完成的 Shell 任务 `status=error` 时仍明确要求告知失败并跟进；混合 Shell + Subagent 完成时组合「Shell 文案 + 原 `FOLLOW_UP`」。
+  - **测试**：`insert_messages.rs` 新增 2 项单测（success/aborted 条件文案、error 失败文案、混合文案）；`tests/conversation_delivery.rs` 更新 SHELL_FOLLOW_UP 断言并新增 2 项（Shell error 仍要求告知失败；A 两次 InjectContext 追问 + B Shell 完成的时序/上下文/turn 归属回归）。`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿。
+- **新增（桥接空闲检测接口）**：`GET /__byok-api__/runs` 返回 `{"active": N}`（`ConversationRegistry::active_run_count` 统计当前持有 transport 的 generation 数），供桥接在「Agents Window daemon 未走代理」时确认没有执行中的任务后再自动重开 Grok Build（`tests/conversation_delivery.rs::active_runs_endpoint_reports_running_generations`）。
+- 版本号升至 0.2.64。
+
 ## 0.2.63 — 2026-12-24
 
 - **修复（issue #45 最新现场：重复投递的后台完成通知收流缺少空 `turnEnded`，客户端判传输掉线并持续重投）**：

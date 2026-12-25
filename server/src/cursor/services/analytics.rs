@@ -1,12 +1,15 @@
 //! Implements Cursor analytics endpoints and event handling.
+use std::path::{Path, PathBuf};
+
 use axum::{
-    body::{Body, Bytes},
+    body::{to_bytes, Body, Bytes},
     extract::Extension,
-    http::{header, HeaderValue, Request, Response, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::{BufMut, BytesMut};
 use prost::Message;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -54,6 +57,19 @@ const COMPUTER_USE_SIDECAR_INSTALL_PATH: &str = ".cursor/computer-use-sidecar/in
 const COMPUTER_USE_MANIFEST_ENV: &str = "CURSOR_BRIDGE_COMPUTER_USE_MANIFEST_URL";
 const COMPUTER_USE_MANIFEST_PREFIX: &str = "https://downloads.cursor.com/computer-use-sidecar/";
 const LOCAL_RULE: &str = "local_enabled";
+/// Account-scoped Statsig gates that choose between the Molten Agents Window
+/// and the built-in one. The upstream bootstrap carries the signed-in
+/// account's values (under their hashed lookup keys); the local fallback used
+/// to omit them, so the client flipped `gateMirror` to false and kicked the
+/// window back to the built-in Agents Window (hiding `host-native` sessions)
+/// until a later upstream response turned it back on.
+const MOLTEN_AGENTS_WINDOW_GATE: &str = "molten_agents_window";
+const MOLTEN_AGENTS_WINDOW_OPEN_BETA_GATE: &str = "molten_agents_window_open_beta";
+/// Remembers the last upstream values of the Molten gates so a local fallback
+/// keeps the signed-in account's Agents Window instead of flipping it off.
+const GATE_MEMORY_FILE: &str = "statsig-gate-memory.json";
+/// Bytes of an undecodable upstream body logged as hex for diagnosis only.
+const RESPONSE_PREVIEW_BYTES: usize = 24;
 
 #[derive(Clone, PartialEq, Message)]
 struct BootstrapStatsigResponse {
@@ -63,41 +79,99 @@ struct BootstrapStatsigResponse {
     generated_at_ms: u64,
 }
 
+/// Molten gate values observed in the last upstream bootstrap. Absent fields
+/// mean the upstream never reported that gate, so a local fallback keeps the
+/// previous behaviour (no gate injected).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct GateMemory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    molten_agents_window: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    molten_agents_window_open_beta: Option<bool>,
+}
+
 pub async fn bootstrap_statsig(
     Extension(upstream): Extension<proxy::CursorProxy>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
-    match proxy::forward_buffered(&upstream, request).await {
-        Ok(response) if response.status.is_success() => match patch_upstream(response) {
-            Ok(response) => Ok(response),
-            Err(error) => {
-                tracing::warn!(%error, "Cursor Statsig bootstrap was invalid; using local bootstrap");
-                local_response()
-            }
-        },
-        Ok(response) => {
-            tracing::warn!(status = %response.status, "Cursor Statsig bootstrap was rejected; using local bootstrap");
-            local_response()
-        }
+    // Buffer the (tiny) request so an invalid upstream response can be retried
+    // once; Cursor's upstream Intermittently answers 2xx with a non-protobuf
+    // body (edge error page or compressed payload), which used to drop the
+    // account's gates until the next bootstrap.
+    let (parts, body) = request.into_parts();
+    let body = match to_bytes(body, usize::MAX).await {
+        Ok(bytes) => bytes,
         Err(error) => {
-            tracing::warn!(%error, "Cursor Statsig bootstrap was unavailable; using local bootstrap");
-            local_response()
+            tracing::warn!(
+                %error,
+                "cannot read Cursor Statsig bootstrap request; using local bootstrap"
+            );
+            return local_response();
+        }
+    };
+    let mut retried = false;
+    loop {
+        let attempt = Request::from_parts(parts.clone(), Body::from(body.clone()));
+        match proxy::forward_buffered(&upstream, attempt).await {
+            Ok(response) if response.status.is_success() => match patch_upstream(response) {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    if !retried {
+                        retried = true;
+                        tracing::warn!(
+                            %error,
+                            "Cursor Statsig bootstrap was invalid; retrying upstream once"
+                        );
+                        continue;
+                    }
+                    tracing::warn!(
+                        %error,
+                        "Cursor Statsig bootstrap was invalid; using local bootstrap"
+                    );
+                    return local_response();
+                }
+            },
+            Ok(response) => {
+                tracing::warn!(status = %response.status, "Cursor Statsig bootstrap was rejected; using local bootstrap");
+                return local_response();
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Cursor Statsig bootstrap was unavailable; using local bootstrap");
+                return local_response();
+            }
         }
     }
 }
 
 fn patch_upstream(response: proxy::BufferedResponse) -> Result<Response<Body>> {
-    let (framed, payload) = unary_payload(&response.body)?;
-    let mut message = BootstrapStatsigResponse::decode(payload)?;
-    let mut config = serde_json::from_str::<Value>(&message.config)?;
+    let decoded = decode_upstream_body(&response.headers, response.body.clone())?;
+    let (framed, payload) = unary_payload(&decoded.body)?;
+    let mut message = BootstrapStatsigResponse::decode(payload).map_err(|error| {
+        Error::Protocol(format!(
+            "protobuf decode error: {error}; {}",
+            response_summary(&response)
+        ))
+    })?;
+    let mut config = serde_json::from_str::<Value>(&message.config).map_err(|error| {
+        Error::Protocol(format!(
+            "invalid Statsig bootstrap JSON: {error}; {}",
+            response_summary(&response)
+        ))
+    })?;
     enable_agent_retries(&mut config)?;
     disable_local_loop(&mut config)?;
     enable_long_running_jobs(&mut config)?;
     enable_agent_store_sync(&mut config)?;
     enable_agent_host(&mut config)?;
     disable_agent_websocket(&mut config)?;
+    remember_molten_gates(&config);
     log_gates("upstream", &config);
     message.config = serde_json::to_string(&config)?;
+    let mut response = response;
+    if decoded.decompressed {
+        response.headers.remove(header::CONTENT_ENCODING);
+        response.headers.remove("connect-content-encoding");
+    }
     Ok(response.with_body(encode_unary(&message, framed)))
 }
 
@@ -162,6 +236,7 @@ fn local_config_at(generated_at_ms: u64) -> Result<Value> {
     enable_agent_host(&mut config)?;
     disable_agent_websocket(&mut config)?;
     enable_local_computer_use(&mut config)?;
+    apply_remembered_molten_gates(&mut config)?;
     Ok(config)
 }
 
@@ -384,6 +459,197 @@ fn log_gates(source: &str, config: &Value) {
     );
 }
 
+/// Reads a gate's boolean value from a Statsig bootstrap config, accepting
+/// either its canonical name or its hashed lookup key.
+fn gate_value(config: &Value, name: &str) -> Option<bool> {
+    let gates = config.get("feature_gates")?.as_object()?;
+    let hashed = statsig_key(config, name);
+    [name.to_owned(), hashed]
+        .into_iter()
+        .find_map(|key| gates.get(&key))
+        .and_then(|gate| gate.get("value"))
+        .and_then(Value::as_bool)
+}
+
+fn gate_memory_path() -> Option<PathBuf> {
+    crate::config::managed_data_dir()
+        .ok()
+        .map(|directory| directory.join(GATE_MEMORY_FILE))
+}
+
+fn load_gate_memory(path: &Path) -> Option<GateMemory> {
+    let data = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<GateMemory>(&data).ok()
+}
+
+fn save_gate_memory(path: &Path, memory: &GateMemory) -> Result<()> {
+    let encoded = serde_json::to_vec(memory)?;
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, encoded)?;
+    std::fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+/// Persists the Molten gates reported by a healthy upstream bootstrap so a
+/// later local fallback can keep the signed-in account's Agents Window. Writes
+/// only when the values changed; failures never break the bootstrap.
+fn remember_molten_gates(config: &Value) {
+    let updated = GateMemory {
+        molten_agents_window: gate_value(config, MOLTEN_AGENTS_WINDOW_GATE),
+        molten_agents_window_open_beta: gate_value(config, MOLTEN_AGENTS_WINDOW_OPEN_BETA_GATE),
+    };
+    let Some(path) = gate_memory_path() else {
+        return;
+    };
+    if load_gate_memory(&path).as_ref() == Some(&updated) {
+        return;
+    }
+    if let Err(error) = save_gate_memory(&path, &updated) {
+        tracing::warn!(%error, path = %path.display(), "cannot persist Statsig gate memory");
+    }
+}
+
+fn apply_gate_memory(config: &mut Value, memory: &GateMemory) -> Result<()> {
+    if let Some(enabled) = memory.molten_agents_window {
+        set_gate(config, MOLTEN_AGENTS_WINDOW_GATE, enabled)?;
+    }
+    if let Some(enabled) = memory.molten_agents_window_open_beta {
+        set_gate(config, MOLTEN_AGENTS_WINDOW_OPEN_BETA_GATE, enabled)?;
+    }
+    Ok(())
+}
+
+/// Re-applies the remembered upstream Molten gates to a local bootstrap. With
+/// no remembered values (virtual account, first launch, upstream never
+/// healthy) the gates stay absent, keeping the client's default behaviour.
+fn apply_remembered_molten_gates(config: &mut Value) -> Result<()> {
+    let Some(path) = gate_memory_path() else {
+        return Ok(());
+    };
+    let Some(memory) = load_gate_memory(&path) else {
+        return Ok(());
+    };
+    apply_gate_memory(config, &memory)
+}
+
+/// Compact description of an upstream response for failure logs: status and
+/// encoding headers plus a short hex prefix of the body (never the body).
+fn response_summary(response: &proxy::BufferedResponse) -> String {
+    let header_value = |name: &str| {
+        response
+            .headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("-")
+    };
+    let preview: String = response
+        .body
+        .iter()
+        .take(RESPONSE_PREVIEW_BYTES)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!(
+        "status={} content_type={} content_encoding={} connect_content_encoding={} body_len={} body_prefix_hex={}",
+        response.status,
+        header_value("content-type"),
+        header_value("content-encoding"),
+        header_value("connect-content-encoding"),
+        response.body.len(),
+        preview
+    )
+}
+
+struct DecodedBody {
+    body: Bytes,
+    decompressed: bool,
+}
+
+/// Decodes a compressed upstream bootstrap body. The forward explicitly asks
+/// for `identity`, but an edge still occasionally answers with a compressed
+/// HTTP body; decoding it here keeps those responses patchable.
+fn decode_upstream_body(headers: &HeaderMap, body: Bytes) -> Result<DecodedBody> {
+    let encoding = ["content-encoding", "connect-content-encoding"]
+        .into_iter()
+        .find_map(|name| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        });
+    let Some(encoding) = encoding else {
+        return Ok(DecodedBody {
+            body,
+            decompressed: false,
+        });
+    };
+    let encodings: Vec<&str> = encoding
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("identity"))
+        .collect();
+    if encodings.is_empty() {
+        return Ok(DecodedBody {
+            body,
+            decompressed: false,
+        });
+    }
+    let mut payload = body;
+    for encoding in encodings.iter().rev() {
+        payload = decompress_body(encoding, payload)?;
+    }
+    Ok(DecodedBody {
+        body: payload,
+        decompressed: true,
+    })
+}
+
+fn decompress_body(encoding: &str, payload: Bytes) -> Result<Bytes> {
+    let normalized = encoding.trim().to_ascii_lowercase();
+    let decoded = match normalized.as_str() {
+        "gzip" | "x-gzip" => read_all(flate2::read::GzDecoder::new(payload.as_ref()))
+            .map_err(|error| Error::Protocol(format!("invalid gzip Statsig response: {error}")))?,
+        "deflate" => {
+            let mut decoder = flate2::read::ZlibDecoder::new(payload.as_ref());
+            match read_all(&mut decoder) {
+                Ok(decoded) => decoded,
+                Err(zlib_error) => {
+                    let mut fallback = flate2::read::DeflateDecoder::new(payload.as_ref());
+                    read_all(&mut fallback).map_err(|deflate_error| {
+                        Error::Protocol(format!(
+                            "invalid deflate Statsig response: zlib={zlib_error}; raw={deflate_error}"
+                        ))
+                    })?
+                }
+            }
+        }
+        "br" => read_all(brotli::Decompressor::new(payload.as_ref(), 4096)).map_err(|error| {
+            Error::Protocol(format!("invalid brotli Statsig response: {error}"))
+        })?,
+        "zstd" => {
+            let mut decoder =
+                zstd::stream::read::Decoder::new(payload.as_ref()).map_err(|error| {
+                    Error::Protocol(format!("cannot open zstd Statsig response: {error}"))
+                })?;
+            read_all(&mut decoder).map_err(|error| {
+                Error::Protocol(format!("invalid zstd Statsig response: {error}"))
+            })?
+        }
+        other => {
+            return Err(Error::Protocol(format!(
+                "unsupported Statsig response encoding: {other}"
+            )))
+        }
+    };
+    Ok(Bytes::from(decoded))
+}
+
+fn read_all(mut reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output)?;
+    Ok(output)
+}
+
 fn enabled_gate(name: &str) -> Value {
     json!({
         "name": name,
@@ -446,6 +712,8 @@ mod tests {
         assert_eq!(djb2("nal_agent_retries"), "101914982");
         assert_eq!(djb2("agent_host_local_loop"), "1967931573");
         assert_eq!(djb2("nal_websocket_client"), "579159465");
+        assert_eq!(djb2(MOLTEN_AGENTS_WINDOW_GATE), "754718933");
+        assert_eq!(djb2(MOLTEN_AGENTS_WINDOW_OPEN_BETA_GATE), "2020266971");
     }
 
     #[test]
@@ -518,5 +786,179 @@ mod tests {
         );
         assert_eq!(desktop_sidecar_manifest("windows", "x86", url), None);
         assert_eq!(desktop_sidecar_manifest("linux", "x86_64", url), None);
+    }
+
+    #[test]
+    fn gate_value_reads_canonical_and_hashed_entries() {
+        let mut gates = Map::new();
+        gates.insert(
+            "754718933".into(),
+            json!({"name": "754718933", "value": true}),
+        );
+        gates.insert(
+            MOLTEN_AGENTS_WINDOW_OPEN_BETA_GATE.into(),
+            json!({"name": MOLTEN_AGENTS_WINDOW_OPEN_BETA_GATE, "value": false}),
+        );
+        let config = json!({"feature_gates": Value::Object(gates), "hash_used": "djb2"});
+
+        assert_eq!(gate_value(&config, MOLTEN_AGENTS_WINDOW_GATE), Some(true));
+        assert_eq!(
+            gate_value(&config, MOLTEN_AGENTS_WINDOW_OPEN_BETA_GATE),
+            Some(false)
+        );
+        assert_eq!(gate_value(&config, "missing_gate"), None);
+
+        let mut updated = config.clone();
+        updated["feature_gates"][djb2(MOLTEN_AGENTS_WINDOW_GATE)] = json!({"value": false});
+        assert_eq!(gate_value(&updated, MOLTEN_AGENTS_WINDOW_GATE), Some(false));
+    }
+
+    #[test]
+    fn gate_memory_round_trips_and_applies_under_both_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(GATE_MEMORY_FILE);
+        let memory = GateMemory {
+            molten_agents_window: Some(true),
+            molten_agents_window_open_beta: Some(true),
+        };
+        save_gate_memory(&path, &memory).unwrap();
+        assert_eq!(load_gate_memory(&path), Some(memory.clone()));
+
+        let mut config = json!({"feature_gates": {}, "hash_used": "djb2"});
+        apply_gate_memory(&mut config, &memory).unwrap();
+        for name in [
+            MOLTEN_AGENTS_WINDOW_GATE,
+            MOLTEN_AGENTS_WINDOW_OPEN_BETA_GATE,
+        ] {
+            assert_eq!(config["feature_gates"][name]["value"], Value::Bool(true));
+            assert_eq!(
+                config["feature_gates"][djb2(name)]["value"],
+                Value::Bool(true)
+            );
+        }
+    }
+
+    #[test]
+    fn gate_memory_skips_missing_values_and_ignores_corrupt_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(GATE_MEMORY_FILE);
+        assert_eq!(load_gate_memory(&path), None);
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(load_gate_memory(&path), None);
+
+        let memory = GateMemory {
+            molten_agents_window: Some(false),
+            molten_agents_window_open_beta: None,
+        };
+        let mut config = json!({"feature_gates": {}, "hash_used": "djb2"});
+        apply_gate_memory(&mut config, &memory).unwrap();
+        assert_eq!(
+            config["feature_gates"][MOLTEN_AGENTS_WINDOW_GATE]["value"],
+            Value::Bool(false)
+        );
+        assert_eq!(
+            config["feature_gates"][djb2(MOLTEN_AGENTS_WINDOW_GATE)]["value"],
+            Value::Bool(false)
+        );
+        assert!(config["feature_gates"]
+            .get(MOLTEN_AGENTS_WINDOW_OPEN_BETA_GATE)
+            .is_none());
+        assert!(config["feature_gates"]
+            .get(djb2(MOLTEN_AGENTS_WINDOW_OPEN_BETA_GATE))
+            .is_none());
+    }
+
+    #[test]
+    fn decodes_compressed_upstream_bodies() {
+        use std::io::Write as _;
+
+        let protobuf = BootstrapStatsigResponse {
+            config: r#"{"feature_gates":{},"hash_used":"djb2"}"#.into(),
+            generated_at_ms: 1,
+        }
+        .encode_to_vec();
+
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(&protobuf).unwrap();
+        let gzip = gzip.finish().unwrap();
+
+        let mut deflate =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        deflate.write_all(&protobuf).unwrap();
+        let deflate = deflate.finish().unwrap();
+
+        let mut brotli = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+        brotli.write_all(&protobuf).unwrap();
+        let brotli = brotli.into_inner();
+
+        let zstd = zstd::stream::encode_all(protobuf.as_slice(), 0).unwrap();
+
+        let cases: [(&str, &[u8]); 5] = [
+            ("gzip", &gzip),
+            ("x-gzip", &gzip),
+            ("deflate", &deflate),
+            ("br", &brotli),
+            ("zstd", &zstd),
+        ];
+        for (encoding, body) in cases {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_ENCODING,
+                HeaderValue::from_str(encoding).unwrap(),
+            );
+            let decoded = decode_upstream_body(&headers, Bytes::copy_from_slice(body)).unwrap();
+            assert_eq!(
+                decoded.body.as_ref(),
+                protobuf.as_slice(),
+                "encoding {encoding}"
+            );
+            assert!(decoded.decompressed, "encoding {encoding}");
+        }
+
+        let mut identity = HeaderMap::new();
+        identity.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        let decoded = decode_upstream_body(&identity, Bytes::copy_from_slice(&protobuf)).unwrap();
+        assert_eq!(decoded.body.as_ref(), protobuf.as_slice());
+        assert!(!decoded.decompressed);
+
+        let mut connect = HeaderMap::new();
+        connect.insert("connect-content-encoding", HeaderValue::from_static("gzip"));
+        let decoded = decode_upstream_body(&connect, Bytes::from(gzip)).unwrap();
+        assert_eq!(decoded.body.as_ref(), protobuf.as_slice());
+
+        let mut unknown = HeaderMap::new();
+        unknown.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_static("compress"),
+        );
+        assert!(decode_upstream_body(&unknown, Bytes::from_static(b"x")).is_err());
+
+        let mut broken = HeaderMap::new();
+        broken.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        assert!(decode_upstream_body(&broken, Bytes::from_static(b"not gzip")).is_err());
+    }
+
+    #[test]
+    fn response_summary_reports_headers_and_body_prefix() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        let response = proxy::BufferedResponse {
+            status: StatusCode::OK,
+            headers,
+            body: Bytes::from_static(b"<!DOCTYPE html>"),
+        };
+        let summary = response_summary(&response);
+        assert!(summary.contains("status=200 OK"), "{summary}");
+        assert!(summary.contains("content_type=text/html"), "{summary}");
+        assert!(summary.contains("content_encoding=gzip"), "{summary}");
+        assert!(summary.contains("body_len=15"), "{summary}");
+        assert!(
+            summary.contains("body_prefix_hex=3c21444f43545950452068746d6c3e"),
+            "{summary}"
+        );
     }
 }

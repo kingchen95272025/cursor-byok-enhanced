@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.63**，对应插件 `0.3.23`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.64**，对应插件 `0.3.29`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -201,7 +201,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.63
+  --version          → 输出 0.2.64
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -221,7 +221,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.63`。
+- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.64`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -664,3 +664,23 @@ is_background =
 - **根因**：0.2.51 只为 `stale`（`FinishConsumed`）补了空 `turn_ended(None)`；`FinishDuplicate`（`runtime.rs`）及 `spawn_run_request` 的「全已接受」「并发 claim 被拒」「有效完成并入活跃 run」「`StaleTarget`」收流分支都只 `RunFinished Success` / `finish_success`，不发 `turnEnded`。
 - **修复（`cursor/conversation/runtime.rs`）**：`FinishDuplicate` 与 `FinishConsumed` 合并为同一收流分支，均先发空 `turn_ended(None)` 再 `finish_success`；`spawn_run_request` 的 all-accepted、并发 claim 被拒、并入活跃 run（活跃 run 不在本 transport 时）与 `StaleTarget` 统一改用 `finish_consumed_stream`（空 `turnEnded` + `RunFinished Success`）。`handlers.rs` 的 `only_duplicate` 判定与 `duplicate_completion` / `consumed_completion` trace 字段保持不变。
 - **验证**：`tests/resume_and_cancel.rs`（duplicate resend 与二次重复投递均断言空 `turnEnded`）；`tests/conversation_delivery.rs`（并入活跃 run、重复完成用例断言自身流以空 `turnEnded` 收尾）；协议 harness（真实 TLS/HTTP2/Connect 帧）三轮投递 stale → duplicate → duplicate 每轮均 `turnEnded`、0 模型调用；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（28 套件 472 项通过）。
+
+### 4.25 BootstrapStatsig 回退保留 Molten 门控与上游异常容错（issue #64，0.2.64）
+
+- **现象**：Grok Build（Cursor）3.36.4 在 Molten 窗口下新建的 `host-native` 会话反复“消失”：窗口被切回内置 Agents Window，随后左下角亮起重启按钮，点击重启切回 Molten 后会话重新出现。`main.log` 交替出现 `molten_agents_window is on/off for the signed-in account` 与 `[AgentsWindowSwitch]` 重启提示；`engine.log` 同日出现 `Cursor Statsig bootstrap was invalid; using local bootstrap`（`unexpected end group tag` / `invalid wire type value: 6`）并跟随 `serving Cursor Statsig bootstrap source="local"`。
+- **根因**：`BootstrapStatsig` 上游偶发返回 2xx 但响应体不是合法 protobuf（压缩体或边缘错误页），`patch_upstream` 解码失败 → `local_response()`；local bootstrap 的 `feature_gates` 只有本地固定 gate，缺账号级 `molten_agents_window`（djb2 `754718933`）与 `molten_agents_window_open_beta`（`2020266971`）——客户端按此把 `cursor.agentsWindow.gateMirror` 置为 `gate=false / openBeta=false`，窗口切回内置 Agents Window；下一次上游成功恢复 `true` 时触发 `[AgentsWindowSwitch] Offering a restart that moves the Agents Window to molten`（复用 `UpdateService` 的 `ready` 状态）。
+- **修复（`cursor/services/analytics.rs`）**：
+  - `decode_upstream_body`：按响应头 `Content-Encoding` / `Connect-Content-Encoding` 解压上游响应（gzip/x-gzip、deflate（zlib 优先，回退 raw）、br、zstd；逗号分隔多层编码逆序解压），解压后移除响应压缩头并重写 body；`server/Cargo.toml` 直接依赖 `brotli = "8"`、`zstd = "0.13"`（均已在 Cargo.lock 依赖树内，不新增编译单元）。
+  - `bootstrap_statsig`：先缓冲请求体，上游 2xx 但 `patch_upstream` 失败时以相同 headers + body 重试上游一次，仍失败才回退 local；`patch_upstream` 解码 / JSON 失败错误信息附带 `response_summary`（`status`、`content-type`、`content-encoding`、`connect-content-encoding`、`body_len`、`body_prefix_hex`（前 24 字节））。
+  - `GET /__byok-api__/runs`：返回 `{"active": N}`（`ConversationRegistry::active_run_count`，当前持有 transport 的 generation 数），供桥接判断客户端空闲后再修复 Agents Window daemon 的代理环境；`tests/conversation_delivery.rs::active_runs_endpoint_reports_running_generations` 断言执行中为 1、完成后为 0。
+  - `GateMemory`（`statsig-gate-memory.json`）：`patch_upstream` 成功时读取上游 config 的两个 Molten gate 值（canonical 或 hashed 键均可）并在值变化时原子写入 `<data_dir>/statsig-gate-memory.json`；`local_config_at` 调用 `apply_remembered_molten_gates`，有缓存时以 canonical + hashed 双键 `set_gate`，无缓存时不注入（虚拟账号与首次启动保持原行为）；上游报告 `false` 时缓存同样更新，回退时保持关闭。
+- **验证**：`analytics.rs` 单测（`gate_value_reads_canonical_and_hashed_entries`、`gate_memory_round_trips_and_applies_under_both_keys`、`gate_memory_skips_missing_values_and_ignores_corrupt_files`、`decodes_compressed_upstream_bodies`、`response_summary_reports_headers_and_body_prefix`，djb2 断言补 `754718933` / `2020266971`）；`tests/statsig_bootstrap.rs`（mock 上游：正常写入缓存、坏响应重试成功、连续坏响应回退保留 molten、gzip 响应解压、无缓存不注入、上游 false 覆盖缓存）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿。
+
+### 4.26 后台 Shell 完成提示语条件化与 Steer 追问顺序回归（issue #63，0.2.64）
+
+- **现象**：长会话中后台 Shell 终止（SIGTERM/aborted）后，客户端发起 `background_task_completion` 新 Run，模型输出一条只解释后台命令终止的回复；前台模型的结论已回答生成期间追加的两条 Steer 追问（U1、U2），但界面自上而下显示为「结论 → 后台命令结束卡片 → U1 → U2 → 多余回复」。
+- **根因**：`compile/insert_messages.rs` 的 `SHELL_FOLLOW_UP` 固定要求 “Briefly inform the user about the task result”，与 `<system_notification>` 的 “If you were already aware, ignore this notification” 冲突；对纯 Shell 完成（success / aborted / error）都无条件拼上该 `<user_query>`，模型因此总被要求额外回一条。排序方面，`output.rs` 对每条注入依次发 `context_injection_state(queued) → delivered → user_message_appended`，A 的模型上下文末尾为 U1、U2（trailing），B 的上下文为 A 结论 + `runtime:background-completed`，checkpoint turns 为 `[A turn, B simulated turn]`——引擎侧顺序与协议一致；UI 错位来自客户端对 `userMessageAppended` / checkpoint 的渲染（`_appendUserMessageToHandle` 末尾插入等），官方转发路径的同一提示冲突亦为客户端自有文本。
+- **修复（`cursor/compile/insert_messages.rs`）**：
+  - `SHELL_FOLLOW_UP` 改为条件式：“Only notify the user about the background shell task result if it changes your conclusions, unblocks further work, or requires user action. If the task ended as expected without affecting the conversation, do not reply to this notification and do not restate the result. Perform any follow-up actions the result requires.”；
+  - 新增 `SHELL_FOLLOW_UP_FAILED`：任一完成的 Shell 任务 `status=error` 时仍明确要求告知失败并跟进（“The background shell task failed. Briefly inform the user about the failure and perform any follow-up actions (if needed).”）；`project()` 按状态选择文案，混合 Shell + Subagent 完成时组合「Shell 文案 + 原 `FOLLOW_UP`」；`<system_notification>` 文本与 `reason=TaskProgress/Reparented` 的去重路径不变。
+- **验证**：`insert_messages.rs` 新增 `shell_completion_only_notifies_when_the_result_matters`、`mixed_shell_and_subagent_completion_keeps_both_prompts`；`tests/conversation_delivery.rs` 更新 `SHELL_FOLLOW_UP` 常量与断言，新增 `failed_background_shell_completion_still_asks_to_inform_the_user` 与 `steer_followups_then_background_shell_completion_keeps_order`（A 两次 InjectContext 注入 + 完成 + B Shell aborted 完成：断言 queued/delivered/appended 顺序、A 第 3 次模型上下文末两项为 U1/U2、B 上下文 U1 < U2 < 结论 < `runtime:background-completed` 且 runtime 在末尾、B 文案为条件式不含 “Briefly inform”、checkpoint turns = `[A turn, B simulated turn]`）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿。

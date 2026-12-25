@@ -1057,6 +1057,13 @@ impl ConversationRegistry {
         completions.insert(key, Instant::now());
     }
 
+    /// Number of conversations whose generation currently owns a transport.
+    /// The bridge uses it to tell an idle client from one with a turn running
+    /// before it repairs the Agents Window proxy environment.
+    pub async fn active_run_count(&self) -> usize {
+        self.inner.current.lock().await.len()
+    }
+
     pub(crate) async fn release(&self, conversation_id: &ConversationId, run_id: &RunId) {
         let mut current = self.inner.current.lock().await;
         if current

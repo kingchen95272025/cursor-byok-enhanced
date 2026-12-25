@@ -18,9 +18,24 @@ pub(super) const FOLLOW_UP: &str = concat!(
     "Don't repeat the same confirmation every time."
 );
 
+/// Shell completion notifications only need a reply when the result matters.
+/// The previous wording ("Briefly inform the user about the task result")
+/// forced an extra assistant message on every background shell exit — even an
+/// aborted task the model had already moved past — which the client rendered
+/// after the conclusion (issue #63).
 pub(super) const SHELL_FOLLOW_UP: &str = concat!(
-    "Briefly inform the user about the task result and perform any follow-up actions (if needed). ",
-    "If there's no follow-ups needed, don't explicitly say that."
+    "Only notify the user about the background shell task result if it changes your conclusions, ",
+    "unblocks further work, or requires user action. ",
+    "If the task ended as expected without affecting the conversation, ",
+    "do not reply to this notification and do not restate the result. ",
+    "Perform any follow-up actions the result requires."
+);
+
+/// A failed background shell still needs to reach the user: keep an explicit
+/// instruction when any finished shell completion reports `status: error`.
+pub(super) const SHELL_FOLLOW_UP_FAILED: &str = concat!(
+    "The background shell task failed. ",
+    "Briefly inform the user about the failure and perform any follow-up actions (if needed)."
 );
 
 #[derive(Debug)]
@@ -179,10 +194,19 @@ pub(super) fn project(
     let (first, _) = completions.values().next().ok_or_else(|| {
         Error::Protocol("background task notification contains no finished task".into())
     })?;
+    let shell_failed = completions.values().any(|(completion, _)| {
+        completion.kind == pb::BackgroundTaskKind::Shell as i32
+            && completion.status == pb::BackgroundTaskStatus::Error as i32
+    });
+    let shell_text = if shell_failed {
+        SHELL_FOLLOW_UP_FAILED
+    } else {
+        SHELL_FOLLOW_UP
+    };
     let text = match (has_shell, has_subagent) {
-        (true, false) => SHELL_FOLLOW_UP.into(),
+        (true, false) => shell_text.into(),
         (false, true) => FOLLOW_UP.into(),
-        (true, true) => format!("{SHELL_FOLLOW_UP}\n\n{FOLLOW_UP}"),
+        (true, true) => format!("{shell_text}\n\n{FOLLOW_UP}"),
         (false, false) => unreachable!(),
     };
     Ok(Projection {
@@ -369,5 +393,81 @@ mod tests {
         assert!(error
             .to_string()
             .contains("duplicate background task completion"));
+    }
+
+    fn shell_completion(
+        status: pb::BackgroundTaskStatus,
+        tool_call_id: &str,
+    ) -> pb::BackgroundTaskCompletion {
+        pb::BackgroundTaskCompletion {
+            task_id: "task-1".into(),
+            kind: pb::BackgroundTaskKind::Shell as i32,
+            status: status as i32,
+            title: "Shell task".into(),
+            reason: pb::BackgroundTaskCompletionReason::TaskFinished as i32,
+            tool_call_id: Some(tool_call_id.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shell_completion_only_notifies_when_the_result_matters() {
+        for status in [
+            pb::BackgroundTaskStatus::Success,
+            pb::BackgroundTaskStatus::Aborted,
+        ] {
+            let projection = project(
+                &action(vec![shell_completion(status, "shell-1")]),
+                pb::AgentMode::Agent as i32,
+                |_| None,
+            )
+            .unwrap();
+            assert_eq!(projection.turn_user.text, SHELL_FOLLOW_UP);
+            assert!(
+                !projection.turn_user.text.contains("Briefly inform"),
+                "routine shell exits must not force a user-facing reply"
+            );
+            assert!(projection.turn_user.text.contains("Only notify the user"));
+        }
+
+        let failed = project(
+            &action(vec![shell_completion(
+                pb::BackgroundTaskStatus::Error,
+                "shell-1",
+            )]),
+            pb::AgentMode::Agent as i32,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(failed.turn_user.text, SHELL_FOLLOW_UP_FAILED);
+        assert!(failed.turn_user.text.contains("failed"));
+        assert!(failed.context.contains("status: error"));
+    }
+
+    #[test]
+    fn mixed_shell_and_subagent_completion_keeps_both_prompts() {
+        let projection = project(
+            &action(vec![
+                shell_completion(pb::BackgroundTaskStatus::Success, "shell-1"),
+                completion(Some("agent-1"), "call-1"),
+            ]),
+            pb::AgentMode::Agent as i32,
+            |_| Some("agent-1".into()),
+        )
+        .unwrap();
+        assert!(projection.turn_user.text.contains(SHELL_FOLLOW_UP));
+        assert!(projection.turn_user.text.contains(FOLLOW_UP));
+
+        let failed = project(
+            &action(vec![
+                shell_completion(pb::BackgroundTaskStatus::Error, "shell-1"),
+                completion(Some("agent-1"), "call-1"),
+            ]),
+            pb::AgentMode::Agent as i32,
+            |_| Some("agent-1".into()),
+        )
+        .unwrap();
+        assert!(failed.turn_user.text.contains(SHELL_FOLLOW_UP_FAILED));
+        assert!(failed.turn_user.text.contains(FOLLOW_UP));
     }
 }
