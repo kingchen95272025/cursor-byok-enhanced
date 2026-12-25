@@ -154,7 +154,7 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
                 "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
                 "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
                 "context_window_tokens":m.context.filter(|v| *v > 0),
-                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.66"}
+                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.67"}
             });
             if let Some(endpoint) = openai_endpoint {
                 value["openai_endpoint"] = json!(endpoint);
@@ -224,6 +224,36 @@ fn init_diagnostics(lite: bool) {
         .init();
 }
 
+/// Test/diagnostic override for the official Cursor upstream
+/// (`CURSOR_BRIDGE_OFFICIAL_UPSTREAM`). Only a plain `http://` loopback base
+/// URL is accepted so a stray variable can never send official traffic off the
+/// machine; anything else is rejected before the engine starts.
+fn parse_official_upstream(value: &str) -> Result<Option<String>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let url = url::Url::parse(value)
+        .map_err(|error| format!("invalid CURSOR_BRIDGE_OFFICIAL_UPSTREAM: {error}"))?;
+    if url.scheme() != "http"
+        || !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("CURSOR_BRIDGE_OFFICIAL_UPSTREAM must be a plain http:// loopback URL".into());
+    }
+    Ok(Some(value.trim_end_matches('/').to_string()))
+}
+
+fn official_upstream_override() -> Result<Option<String>, String> {
+    match std::env::var("CURSOR_BRIDGE_OFFICIAL_UPSTREAM") {
+        Ok(value) => parse_official_upstream(&value),
+        Err(_) => Ok(None),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Lite mode keeps SQLite in process memory. Request forwarding, runs and
@@ -236,11 +266,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let argument = std::env::args().nth(1);
     if argument.as_deref() == Some("--version") {
-        println!("0.2.66");
+        println!("0.2.67");
         return Ok(());
     }
     if argument.as_deref() == Some("--help") || argument.is_none() {
-        println!("cursor-magpie-bridge 0.2.66\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
+        println!("cursor-magpie-bridge 0.2.67\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust. CURSOR_BRIDGE_OFFICIAL_UPSTREAM=http://127.0.0.1:PORT redirects official forwarding to a loopback test upstream.");
         return Ok(());
     }
     // A dedicated directory is mandatory: never open the desktop BYOK database.
@@ -265,6 +295,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|connection| connection.auto_review)
         .unwrap_or_default();
+    let official_upstream = official_upstream_override()?;
+    if let Some(upstream) = &official_upstream {
+        tracing::warn!(
+            %upstream,
+            "CURSOR_BRIDGE_OFFICIAL_UPSTREAM redirects official forwarding to a loopback test upstream"
+        );
+    }
     let BridgeCatalogue {
         inputs,
         default_model_hash,
@@ -325,7 +362,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         clients,
         agent_review.clone(),
         auto_review.clone(),
-        None,
+        official_upstream.clone(),
     )?;
     if !merge_official_models {
         router = router.layer(axum::Extension(
@@ -336,6 +373,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let harness = CursorHarness::new(store.clone())?;
     harness.set_agent_review(agent_review);
     harness.set_auto_review(auto_review);
+    harness.set_official_upstream(official_upstream.clone());
     harness.set_backend_addr(address);
     harness.set_transport_registry(registry.clone());
     let proxy = harness.start_proxy_only().await?;
@@ -622,5 +660,32 @@ mod tests {
         assert_eq!(b.unwrap().len(), 2);
         // The seeded service_settings row proves migrations ran in memory too.
         assert!(!store.detailed_logging().await.unwrap());
+    }
+
+    #[test]
+    fn official_upstream_override_accepts_only_plain_loopback_http() {
+        assert_eq!(parse_official_upstream("").unwrap(), None);
+        assert_eq!(parse_official_upstream("  ").unwrap(), None);
+        assert_eq!(
+            parse_official_upstream("http://127.0.0.1:41234/").unwrap(),
+            Some("http://127.0.0.1:41234".into())
+        );
+        assert_eq!(
+            parse_official_upstream("http://localhost:41234").unwrap(),
+            Some("http://localhost:41234".into())
+        );
+        for rejected in [
+            "https://api2.cursor.sh",
+            "http://example.com:41234",
+            "https://127.0.0.1:41234",
+            "http://user:pass@127.0.0.1:41234",
+            "http://127.0.0.1:41234/?x=1",
+            "not a url",
+        ] {
+            assert!(
+                parse_official_upstream(rejected).is_err(),
+                "{rejected} must be rejected"
+            );
+        }
     }
 }

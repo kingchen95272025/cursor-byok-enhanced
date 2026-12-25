@@ -1,0 +1,81 @@
+name: Nightly
+
+# Issue #62 Tier 1: nightly server tests on Linux and macOS, including the
+# `#[ignore = "nightly long"]` fault-injection, long-session and migration
+# recovery scenarios. Nightly-only report fragments land in
+# target/nightly-reports and are archived as artifacts.
+
+on:
+  schedule:
+    - cron: "41 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  server-nightly:
+    name: Server nightly (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Run server tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p cursor-server 2>&1 | tee nightly-server-tests.log
+
+      - name: Run nightly long and fault-injection tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p cursor-server -- --ignored 2>&1 | tee nightly-long-tests.log
+
+      - name: Write summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Engine nightly (${{ runner.os }})"
+            echo ""
+            for log in nightly-server-tests.log nightly-long-tests.log; do
+              if [ -f "$log" ]; then
+                echo "### $log"
+                echo '```'
+                grep -E '^test result:|^running [0-9]+ tests|^test .* \.\.\. (FAILED|ignored)' "$log" | tail -80 || true
+                echo '```'
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-nightly-${{ matrix.os }}
+          path: |
+            nightly-server-tests.log
+            nightly-long-tests.log
+            target/nightly-reports/*.json
+          if-no-files-found: ignore

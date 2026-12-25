@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.66**，对应插件 `0.3.31`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.67**，对应插件 `0.3.32`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -201,12 +201,13 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.66
+  --version          → 输出 0.2.67
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
 环境：
   CURSOR_BYOK_DATA_DIR 必填、绝对路径
+  CURSOR_BRIDGE_OFFICIAL_UPSTREAM 可选（仅测试/诊断）：http://127.0.0.1|localhost 回环地址，把官方透传改指向本地模拟上游；非回环、https 或带认证/查询的地址在启动前被拒绝
 ```
 
 启动流程：校验目录（允许空目录待机）→ 读取并校验 connection.json → 建立 Store（默认文件库 / 轻量内存库）→ 写入或清除默认模型哈希并原子替换模型目录 → 构建 provider / plugin / transport registry → 启动后端 axum 服务（`127.0.0.1:0`）→ 启动本地 TLS 代理 → stdout 输出就绪事件。
@@ -221,7 +222,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.66`。
+- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.67`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -698,3 +699,17 @@ is_background =
 - **现象**：Auto-Review 分类器挂起时发送 CancelAction，run 以 `canceled` 结束，但分类器超时后的 fail-closed 手动审批结果仍通过 `ExecServerMessage` 派发给客户端（可能执行已取消的旧操作）。
 - **修复**：`run/handle.rs` 新增 `RunHandle::cancellation_token()`；`cursor/tools/mod.rs` 的 `ToolDispatcher::start_batch` 增加 `cancelled: &(dyn Fn() -> bool + Send + Sync)`，在工具循环入口及 `review_call` 返回后检查取消，已取消则停止派发；`cursor/conversation/output.rs` 在派发工具批次前传入 run 取消令牌。分类器等待本身仍按其 deadline 结束（未改 classify 的取消语义）。
 - **测试**：`tests/auto_review.rs::cancel_while_the_auto_review_classifier_is_pending_stops_without_dispatching_tools`；批次 2 另新增 A1/A3/A4/B1/B2/B3/B5/B6/C3/C4 回归用例与 `assert_database_integrity`（共 14 项，引擎 503 项全绿）。
+
+### 4.29 测试用回环官方上游与夜间注入/长稳测试（issue #62 批次 3，0.2.67）
+
+- **动机**：issue #62 要求「官方直连 / 官方透传 / BYOK」三对照在真实引擎上可重复运行，并要求夜间覆盖 429/5xx、无首包、仅心跳、半途断流、多窗口并发与长会话恢复。
+- **测试上游覆盖**：`bin/cursor-magpie-bridge.rs` 读取 `CURSOR_BRIDGE_OFFICIAL_UPSTREAM`，仅接受 `http://` 回环（`127.0.0.1` / `localhost` / `[::1]`）且无用户名、密码、query、fragment 的基础地址；非回环或非法地址在引擎启动前报错退出。`CursorHarness::set_official_upstream`（`local_app/mod.rs`）把同一覆盖传给本地路由与 MITM 代理构造的 `CursorProxy`（生产未设置时仍固定 `https://api2.cursor.sh`）。命中时输出 warn 日志 `CURSOR_BRIDGE_OFFICIAL_UPSTREAM redirects official forwarding to a loopback test upstream`。
+- **测试夹具**：`tests/support/mock_provider.rs`（本地 HTTP/SSE 模拟上游：可脚本化状态码、延迟、SSE 注释心跳、逐条事件、usage/done、中途断流，记录请求路径/查询/头/正文，`Stall` 用于无首包）；`tests/support/nightly.rs`（真实 `ProviderRouter` 装配、`/__byok-api__/runs` 探测、Connect 协议 Run 辅助、`NIGHTLY_REPORT_DIR`/`target/nightly-reports` JSON 报告写入）。
+- **测试**：
+  - `tests/three_way.rs::three_paths_report_comparable_metrics`（C1/C5）：同一探针组跑三路径——官方直连、官方透传（`router_with_upstream`，校验方法/路径/查询/头/正文与 429 透传）、BYOK（真实 HTTP + Connect RunSSE）；记录注入延迟 vs 透传额外耗时、BYOK 工具清单（含 Shell/Read/Task）、401 错误分类、实际 HTTP 版本，写 `three-way.json`。
+  - `tests/fault_matrix.rs`（C3/C4）：快速用例 5 项——401/403/404/422 快速失败不重试、无首包在请求 deadline 内超时且无 ttfr/ttfb、仅心跳被空闲看门狗收束且无内容事件、心跳不计入 `ttfr_ms`/`ttft_ms`、仅 usage/done 不产生有效响应；`#[ignore]` 3 项——408/429/500/502/503 各重试一次成功、持续 503 止于 9 次尝试（1+8、5s 退避）、中途断流保留部分输出并重试一次（写 `fault-matrix-*.json`）。
+  - `tests/multi_window.rs`（A5/A8）：两窗口同会话 steer→steer→cancel→新窗口重发，编号消息在最终历史各恰一次、取消终态 `canceled`；父 Run（子代理完成启动）+ 后台 Shell 完成 + 兄弟会话交错，归属不串、runtime 完成消息各一次、`/__byok-api__/runs` 峰值 2 与归零（写 `multi-window-*.json`）。
+  - `tests/long_session.rs`（B1/B2/B3/B5，`#[ignore = "nightly long"]`）：两轮自动压缩跨 Store 重开且摘要链保留；双图根 + 自动压缩 + 重开（摘要可见、blob 哈希一致可读、无 KV GET）；pending 工具轮跨两次 Store 重开后续聊。
+  - `store/migrations.rs::interrupted_upgrades_at_every_late_stage_keep_rows_and_reject_newer_schemas`（B6，`#[ignore]`）：在迁移 8–13 各阶段中断后完成升级并保留 100 条消息与检查点，外键/quick_check 通过；新版本库（999）打开被拒绝并给出可读错误。
+- **夜间流水线**：新增 `.github/workflows/nightly.yml`（每日 `cron` + `workflow_dispatch`，`ubuntu-22.04` 与 `macos-15-intel`）：常规 `cargo test -p cursor-server` + `-- --ignored` 长版，写入 step summary 并上传日志与 `target/nightly-reports/*.json`。
+- **验证**：`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server`（512 项通过）、`cargo test -p cursor-server -- --ignored`（7 项长版通过）。

@@ -601,4 +601,139 @@ mod tests {
             "foreign key violations: {violations:?}"
         );
     }
+
+    #[tokio::test]
+    #[ignore = "nightly long"]
+    async fn interrupted_upgrades_at_every_late_stage_keep_rows_and_reject_newer_schemas() {
+        let mut expected_versions: Vec<i64> = ALL_MIGRATIONS
+            .iter()
+            .map(|migration| migration.version)
+            .collect();
+        expected_versions.sort();
+
+        // Stop the upgrade after each late migration stage, seed a conversation
+        // with a batch of messages, then let a fresh start finish the upgrade.
+        for interrupt in [8_usize, 9, 10, 11, 12, 13] {
+            let directory = tempfile::tempdir().unwrap();
+            let database_path = directory.path().join("interrupted-stage.db");
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&database_path)
+                .create_if_missing(true)
+                .foreign_keys(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            let historical = migrator_with_line_endings(MigrationLineEndings::Lf);
+            let prefix = Migrator {
+                migrations: Cow::Owned(historical.iter().take(interrupt).cloned().collect()),
+                ..Migrator::DEFAULT
+            };
+            prefix.run(&pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO conversations(conversation_id, updated_at_ms)
+                 VALUES ('kept-conversation', 1)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO conversation_checkpoints(
+                    conversation_id, parent_checkpoint_id, state_digest, created_at_ms
+                 ) VALUES ('kept-conversation', NULL, zeroblob(32), 2)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            for index in 0..100 {
+                sqlx::query(
+                    "INSERT INTO messages(
+                        conversation_id, message_id, role, origin, payload_json, created_at_ms
+                     ) VALUES ('kept-conversation', ?, 'user', 'user', '{}', ?)",
+                )
+                .bind(format!("kept-message-{index}"))
+                .bind(3 + index)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            run(&pool, &database_path, true).await.unwrap();
+
+            let versions: Vec<i64> =
+                sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                versions, expected_versions,
+                "interrupt at stage {interrupt}"
+            );
+            let messages: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id = 'kept-conversation'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let checkpoints: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM conversation_checkpoints
+                 WHERE conversation_id = 'kept-conversation'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                (messages, checkpoints),
+                (100, 1),
+                "interrupt at stage {interrupt} must keep seeded rows"
+            );
+            let violations: Vec<(String, Option<i64>, String, i64)> =
+                sqlx::query_as("PRAGMA foreign_key_check")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert!(
+                violations.is_empty(),
+                "interrupt at stage {interrupt}: {violations:?}"
+            );
+            let quick: String = sqlx::query_scalar("PRAGMA quick_check")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(quick, "ok", "interrupt at stage {interrupt}");
+            pool.close().await;
+        }
+
+        // A database written by a newer engine must be rejected with a readable
+        // migration error instead of being silently downgraded.
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = directory.path().join("newer-schema.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&database_path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        run(&pool, &database_path, true).await.unwrap();
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations(
+                version, description, installed_on, success, checksum, execution_time
+             ) VALUES (999, 'future engine migration', CURRENT_TIMESTAMP, 1, zeroblob(48), 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = run(&pool, &database_path, true)
+            .await
+            .expect_err("a newer schema must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("999") || message.to_lowercase().contains("migration"),
+            "readable newer-schema error: {message}"
+        );
+    }
 }

@@ -96,6 +96,10 @@ struct Inner {
     /// Shared with the MITM proxy so HTTP/2 bidi `AgentService/Run` streams
     /// can be served locally without bouncing through the HTTP/1 backend.
     local_registry: RwLock<Option<TransportRegistry>>,
+    /// Optional loopback stand-in for the official Cursor upstream. Only the
+    /// headless bridge sets this from `CURSOR_BRIDGE_OFFICIAL_UPSTREAM` for
+    /// nightly three-way comparisons; production leaves it unset.
+    official_upstream: RwLock<Option<String>>,
     proxy: Mutex<ProxyRuntime>,
 }
 
@@ -113,6 +117,7 @@ impl CursorHarness {
                     crate::cursor::services::auto_review::AutoReviewConfig::default(),
                 )),
                 local_registry: RwLock::new(None),
+                official_upstream: RwLock::new(None),
                 proxy: Mutex::new(ProxyRuntime::default()),
             }),
         })
@@ -155,6 +160,21 @@ impl CursorHarness {
         *self.inner.local_registry.write() = Some(registry);
     }
 
+    /// Redirects official-mode forwarding to a loopback stand-in upstream.
+    /// Only the headless bridge sets this from `CURSOR_BRIDGE_OFFICIAL_UPSTREAM`
+    /// (test/diagnostic three-way comparisons); production leaves it unset.
+    pub fn set_official_upstream(&self, upstream: Option<String>) {
+        *self.inner.official_upstream.write() = upstream;
+    }
+
+    fn proxy_upstream(&self) -> CursorProxy {
+        let clients = NetworkClients::new(self.inner.store.clone());
+        match self.inner.official_upstream.read().clone() {
+            Some(upstream) => CursorProxy::with_upstream(clients, upstream),
+            None => CursorProxy::cursor(clients),
+        }
+    }
+
     /// Run only the loopback proxy. The caller owns settings and process lifecycle.
     pub async fn start_proxy_only(&self) -> Result<String> {
         if !matches!(self.inner.ca.state()?, CaState::Ready) {
@@ -176,7 +196,7 @@ impl CursorHarness {
         // keeps pointing at a live listener across bridge restarts.
         let requested_port = self.inner.store.port_settings().await?.proxy_port;
         let registry = self.inner.local_registry.read().clone();
-        let upstream = CursorProxy::cursor(NetworkClients::new(self.inner.store.clone()));
+        let upstream = self.proxy_upstream();
         let (url, actual_port) = proxy
             .start(
                 backend,
@@ -304,7 +324,7 @@ impl CursorHarness {
         let requested_port = self.inner.store.port_settings().await?.proxy_port;
         *self.inner.tab_mode.write() = self.inner.store.tab_settings().await?.mode;
         let registry = self.inner.local_registry.read().clone();
-        let upstream = CursorProxy::cursor(NetworkClients::new(self.inner.store.clone()));
+        let upstream = self.proxy_upstream();
         let (url, actual_port) = proxy
             .start(
                 backend_addr,

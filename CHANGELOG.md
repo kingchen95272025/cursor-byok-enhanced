@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.67 — 2026-12-25
+
+- **新增（issue #62 批次 3：测试用回环官方上游 `CURSOR_BRIDGE_OFFICIAL_UPSTREAM`）**：
+  - `bin/cursor-magpie-bridge.rs` 新增 `parse_official_upstream` / `official_upstream_override`：仅接受 `http://` 回环（`127.0.0.1` / `localhost` / `[::1]`）、无认证/query/fragment 的基础地址；非回环、https 或非法 URL 在引擎启动前报错退出。`CursorHarness::set_official_upstream`（`local_app/mod.rs`）让本地 router fallback 与 MITM 代理的 `CursorProxy` 同步指向该覆盖；未设置时保持 `https://api2.cursor.sh`，命中时输出 warn 日志。
+  - 单测 `official_upstream_override_accepts_only_plain_loopback_http`。
+- **测试与夹具（issue #62 批次 3：故障注入矩阵、三对照、并发与长稳）**：
+  - `tests/support/mock_provider.rs`：本地 HTTP/SSE 模拟上游（脚本化状态码、延迟、SSE 注释心跳、逐条事件、usage/done、中途断流，`Stall` 模拟无首包；记录请求方法/路径/查询/头/正文）。`tests/support/nightly.rs`：真实 `ProviderRouter` 装配、Run/`/runs` 辅助、`target/nightly-reports/*.json` 报告写入。
+  - `tests/three_way.rs`（C1/C5）：同一探针组三路径对照（官方直连 / `router_with_upstream` 官方透传 / BYOK over HTTP+Connect），校验透传方法/路径/查询/头/正文与 429 透传、注入延迟 vs 额外耗时、BYOK 工具清单、401 错误分类、实际 HTTP 版本，输出 `three-way.json`。
+  - `tests/fault_matrix.rs`（C3/C4）：快速 5 项（401/403/404/422 不重试、无首包超时、仅心跳空闲超时、心跳不计入 TTFR、仅 usage/done 无有效响应）+ `#[ignore]` 3 项（408/429/500/502/503 重试一次成功、持续 503 止于 9 次、中途断流保留部分输出并重试）。
+  - `tests/multi_window.rs`（A5/A8）：两窗口同会话 steer/steer/cancel/重发编号消息恰一次、取消终态 `canceled`；父 Run + 后台 Shell 完成 + 兄弟会话交错归属、runtime 消息各一次、`/runs` 计数峰值与归零。
+  - `tests/long_session.rs`（B1/B2/B3/B5，`#[ignore = "nightly long"]`）：两轮自动压缩跨 Store 重开；双图根 + 自动压缩 + 重开（摘要可见、blob 哈希一致可读、零 KV GET）；pending 工具跨两次重开。`store/migrations.rs` 长版：迁移 8–13 各阶段中断恢复保留数据、新版本库（999）打开被拒绝。
+  - 新增 `.github/workflows/nightly.yml`（每日 schedule + `workflow_dispatch`，`ubuntu-22.04` + `macos-15-intel`；常规 + `--ignored`，step summary，上传日志与 `target/nightly-reports/*.json`）。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 512 项通过、`cargo test -p cursor-server -- --ignored` 7 项通过。
+- 版本号升至 0.2.67。
+
 ## 0.2.66 — 2026-12-25
 
 - **修复（issue #62 批次 2：取消后不再派发审批等待的超时结果）**：
