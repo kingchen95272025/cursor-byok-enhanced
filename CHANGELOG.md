@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.68 — 2026-12-26
+
+- **修复（issue #66：历史会话中官方 Claude assistant 消息含多个 reasoning signature 时恢复解码失败）**：
+  - **根因**：Cursor 官方 Anthropic 模型（如 `claude-opus-5-5-high-fast`）的单条 assistant 历史消息可能包含多个带独立不透明 `signature` 的 `reasoning` 块（如 `thinking` + `narration`）；`cursor/checkpoint/messages/decode.rs` 的 `decode_assistant` 假设单条消息最多一个签名，遇到第二个直接返回协议错误 `Cursor assistant has multiple reasoning signatures`，导致旧会话切换到任意 BYOK 模型时在 checkpoint 恢复准备阶段 `decode_failed`（客户端重试 4 次后报 `The server failed 4 times`）。
+  - **修复**：新增 `merge_replay_signature`：多个 `cursor_opaque` 官方签名保留首个并跳过其余（`debug` 日志 `skipping additional Cursor reasoning signature`）；单个 BYOK replay envelope（`cursor-byok:v1:`）替换此前的不透明签名；同一消息出现多个 BYOK envelope 仍返回协议错误 `Cursor assistant has multiple reasoning signatures`；`thinking` 仍拼接全部 reasoning 块的文本。
+  - **测试**：`cursor/checkpoint/messages/tests.rs` 新增 `multiple_opaque_reasoning_signatures_decode_without_failing_issue_66`、`multiple_opaque_reasoning_signatures_round_trip_with_concatenated_thinking`、`multiple_byok_replay_envelopes_are_still_rejected`、`byok_replay_envelope_wins_over_opaque_signature`。
+- **修复（issue #65：`request.mcp_tools` 与 `RequestContext.tools` 同时携带 MCP 工具时 `dynamic_mcp` 报归一化重名）**：
+  - **根因**：Cursor CLI 会把同一批 MCP 工具同时发送在 `AgentRunRequest.mcp_tools` 与 `RequestContext.tools`；`cursor/compile/context.rs` 的 `dynamic_mcp` 对 `direct.chain(contextual)` 逐项插入并在归一化名称重复时返回 `duplicate MCP tool name after normalization`，整个 Run 在编译 prompt 前失败，MCP 与 Kettu 工具整轮不可用；不同原始名归一化碰撞（`.`/`/` 等转 `_`）同样失败。
+  - **修复**：按归一化名称先去重，保留先出现的定义（`request.mcp_tools` 优先，重复项在解析 schema 前跳过）；原始名称不同但归一化碰撞时 `warn` 记录 `normalized` / `selected` / `skipped` 并保留第一个；空名称与缺失 `input_schema` 校验保持不变。
+  - **测试**：`cursor/compile/context.rs` 新增 `dynamic_mcp_dedupes_tools_repeated_between_request_and_context`、`dynamic_mcp_keeps_first_definition_when_names_collide_after_normalization`、`dynamic_mcp_skips_duplicate_context_tool_before_parsing_schema`、`dynamic_mcp_still_rejects_a_unique_tool_without_schema`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全绿。
+- 版本号升至 0.2.68。
+
 ## 0.2.67 — 2026-12-25
 
 - **新增（issue #62 批次 3：测试用回环官方上游 `CURSOR_BRIDGE_OFFICIAL_UPSTREAM`）**：

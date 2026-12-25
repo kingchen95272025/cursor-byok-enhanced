@@ -7,8 +7,9 @@ use serde_json::{Map, Value};
 
 use crate::{
     model::{
-        CanonicalMessage, ContentPart, MessageContent, Origin, RecoveredToolRound, Role, ToolCall,
-        ToolCallContent, ToolResultContent, ToolRoundAssistant, ToolRoundId,
+        CanonicalMessage, ContentPart, MessageContent, Origin, ProviderReplayState,
+        RecoveredToolRound, Role, ToolCall, ToolCallContent, ToolResultContent, ToolRoundAssistant,
+        ToolRoundId,
     },
     store::BlobId,
     Error, Result,
@@ -182,12 +183,7 @@ fn decode_assistant(value: &Value, internal_id: &str) -> Result<MessageContent> 
             Some("reasoning") => {
                 thinking.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default());
                 if let Some(signature) = part.get("signature").and_then(Value::as_str) {
-                    if replay_state.is_some() {
-                        return Err(Error::Protocol(
-                            "Cursor assistant has multiple reasoning signatures".into(),
-                        ));
-                    }
-                    replay_state = Some(decode_replay_state(signature)?);
+                    replay_state = merge_replay_signature(replay_state, signature)?;
                 }
             }
             Some("tool-call") => calls.push(ToolCallContent {
@@ -209,9 +205,40 @@ fn decode_assistant(value: &Value, internal_id: &str) -> Result<MessageContent> 
     })
 }
 
-fn decode_replay_state(signature: &str) -> Result<crate::model::ProviderReplayState> {
+/// Folds one reasoning `signature` into the assistant message replay state.
+///
+/// Cursor's official Anthropic-backed models may emit a single assistant
+/// message with several reasoning parts that each carry an opaque signature
+/// (for example `thinking` plus `narration`). Those signatures are not
+/// provider replay envelopes for this engine, so the first opaque value is
+/// kept and later opaque signatures are skipped instead of failing recovery of
+/// the whole historical message (issue #66). BYOK replay envelopes stay
+/// unambiguous: several envelopes in one message are still a protocol
+/// conflict, while a single envelope replaces an earlier opaque signature.
+fn merge_replay_signature(
+    current: Option<ProviderReplayState>,
+    signature: &str,
+) -> Result<Option<ProviderReplayState>> {
+    let is_envelope = signature.starts_with(REPLAY_ENVELOPE_PREFIX);
+    match current {
+        None => Ok(Some(decode_replay_state(signature)?)),
+        Some(existing) if !is_envelope => {
+            tracing::debug!(
+                kept = %existing.provider_kind,
+                "skipping additional Cursor reasoning signature"
+            );
+            Ok(Some(existing))
+        }
+        Some(existing) if existing.provider_kind != "cursor_opaque" => Err(Error::Protocol(
+            "Cursor assistant has multiple reasoning signatures".into(),
+        )),
+        Some(_) => Ok(Some(decode_replay_state(signature)?)),
+    }
+}
+
+fn decode_replay_state(signature: &str) -> Result<ProviderReplayState> {
     let Some(encoded) = signature.strip_prefix(REPLAY_ENVELOPE_PREFIX) else {
-        return Ok(crate::model::ProviderReplayState {
+        return Ok(ProviderReplayState {
             provider_kind: "cursor_opaque".into(),
             value: Value::String(signature.into()),
         });

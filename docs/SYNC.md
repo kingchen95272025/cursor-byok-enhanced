@@ -6,6 +6,7 @@
 
 | 角色 | 位置 | 权限 | 职责 |
 |---|---|---|---|
+| `0.2.68` | `0.3.35` | issue #66：单条历史 assistant 消息含多个官方 opaque `reasoning.signature`（如 thinking + narration）时保留首个并跳过其余，单个 BYOK replay envelope 优先于不透明签名，多个 BYOK envelope 仍报协议冲突，修复历史会话切到桥接模型后恢复解码失败；issue #65：`dynamic_mcp` 按归一化工具名去重（`request.mcp_tools` 优先、重复项跳过、归一化碰撞 warn 保留首个），修复 `request.mcp_tools` 与 `RequestContext.tools` 同时携带 MCP 工具时整轮失败 |
 | `0.2.67` | `0.3.32` | issue #62 批次 3：新增 `CURSOR_BRIDGE_OFFICIAL_UPSTREAM`（仅回环 `http://`，非回环在启动前拒绝）让真实引擎的官方透传可指向本地模拟上游，供夜间三对照与诊断；新增夜间注入矩阵（`fault_matrix`：重试/超时/心跳/断流/TTFR）、三对照（`three_way`）、多窗口并发与归属（`multi_window`）、长版压缩/含图/双重重开（`long_session`）与迁移中断长版；新增 `.github/workflows/nightly.yml`（Linux + macOS，常规 + `--ignored`，日志与 `target/nightly-reports/*.json` artifacts） |
 | `0.2.66` | `0.3.31` | issue #62 批次 2：取消（CancelAction）后 Auto-Review 分类器挂起时不再派发工具——`ToolDispatcher::start_batch` 在派发前后检查 run 取消令牌（`RunHandle::cancellation_token`）；新增 A/B/C 确定性回归用例与 `assert_database_integrity` 夹具 |
 | `0.2.65` | `0.3.30` | issue #62 批次 1：新增只读 `GET /__byok-api__/runs/{run_id}` 与 `Store::run_report`（run 元数据、invalidated、`llm_calls`、`tool_rounds` 调用摘要、`cursor_trace`，不含请求/响应正文与工具参数/结果），供桥接按 Run ID 导出脱敏时间线；测试夹具 `FakeProvider` 增 `push_delayed` / `push_paced`，新增 `write_counter` 唯一编号写入计数 |
@@ -30,7 +31,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.67`，发布标签 `engine-0.2.67`
+- 当前引擎版本：`0.2.68`，发布标签 `engine-0.2.68`
 
 ## 二、独立使用与发布
 
@@ -74,9 +75,9 @@ cargo test -p cursor-server
 3. 提交后打注解标签并推送：
 
 ```sh
-git tag -a engine-0.2.67 -m "cursor-byok-enhanced engine 0.2.67"
+git tag -a engine-0.2.68 -m "cursor-byok-enhanced engine 0.2.68"
 git push origin main
-git push origin engine-0.2.67
+git push origin engine-0.2.68
 ```
 
 ### 3. 升级下游插件

@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.67**，对应插件 `0.3.32`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.68**，对应插件 `0.3.35`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -20,6 +20,7 @@
 | 模型预设 | 控制台按模型的默认 Context / Effort / Fast 预设（`model_configs.preset_*`）；预设变体记为默认，失效回退告警，目录重建保留；请求显式 fast 参数优先 | `model/configuration.rs`、`cursor/compile/model.rs`、`cursor/services/model_catalog.rs`、`store/models.rs`、`migrations/0013_model_presets.sql`、`migrations/0014_model_preset_fast.sql`、`bin/cursor-magpie-bridge.rs` |
 | 根消息编码 | 根消息 JSON 固定 `role` 首位（匹配客户端 `{"role":"user"`/`{"role":"tool"` 前缀）；旧根 Blob 按摘要比对重编码迁移 | `checkpoint/messages/encode.rs`、`checkpoint/roots.rs` |
 | 编辑锚点 | 每轮 `UserMessage` 写入 `conversation_state_blob_id`（本轮开始前 state Blob，`SetBlobArgs` 下发）；复用 turn 缺锚点时 warn 自检；缺失历史 Blob 的引用边跳过 | `checkpoint/turns.rs`、`store/cas.rs` |
+| 历史会话与 MCP 兼容 | 官方模型多条 opaque `reasoning.signature` 保留首个；MCP 工具按归一化名去重（`request.mcp_tools` 优先，碰撞 warn） | `cursor/checkpoint/messages/decode.rs`、`cursor/compile/context.rs` |
 | 存储 | 目录原子替换；轻量内存库；端口持久化；Read 图片 Blob 同步与 Step 引用边 | `store/models.rs`、`store/sqlite.rs`、`conversation/output.rs`、`checkpoint/turns.rs` |
 | Linux | 用户级证书信任判定；vendored OpenSSL | `local_app/ca/mod.rs`、`server/Cargo.toml`、`Cargo.lock` |
 
@@ -201,7 +202,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.67
+  --version          → 输出 0.2.68
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -222,7 +223,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.67`。
+- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.68`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -713,3 +714,13 @@ is_background =
   - `store/migrations.rs::interrupted_upgrades_at_every_late_stage_keep_rows_and_reject_newer_schemas`（B6，`#[ignore]`）：在迁移 8–13 各阶段中断后完成升级并保留 100 条消息与检查点，外键/quick_check 通过；新版本库（999）打开被拒绝并给出可读错误。
 - **夜间流水线**：新增 `.github/workflows/nightly.yml`（每日 `cron` + `workflow_dispatch`，`ubuntu-22.04` 与 `macos-15-intel`）：常规 `cargo test -p cursor-server` + `-- --ignored` 长版，写入 step summary 并上传日志与 `target/nightly-reports/*.json`。
 - **验证**：`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server`（512 项通过）、`cargo test -p cursor-server -- --ignored`（7 项长版通过）。
+
+### 4.30 多条 reasoning 签名历史消息兼容与 MCP 工具归一化去重（issue #66 / #65，0.2.68）
+
+- **现象（issue #66）**：包含 Cursor 官方模型历史消息的旧会话切到任意 Magpie BYOK 模型续聊时，请求在 checkpoint 恢复准备阶段失败（`failed to decode Cursor historical root message ... decode_failed error=Cursor assistant has multiple reasoning signatures`），上游模型一次都不会被调用，客户端重试 4 次后报 `The server failed 4 times`。
+- **根因（issue #66）**：官方 Anthropic 模型（如 `claude-opus-5-5-high-fast`）的单条 assistant 历史消息可能包含多个带独立不透明 `signature` 的 `reasoning` 块（如 `thinking` + `narration`）；`checkpoint/messages/decode.rs::decode_assistant` 假设单条消息最多一个签名，遇到第二个直接返回协议错误。
+- **修复（issue #66，`checkpoint/messages/decode.rs`）**：新增 `merge_replay_signature`：多个 `cursor_opaque` 官方签名保留首个并跳过其余（`debug` 日志 `skipping additional Cursor reasoning signature`）；单个 BYOK replay envelope（`cursor-byok:v1:`）替换此前的官方不透明签名；同一消息出现多个 BYOK envelope 仍返回协议错误 `Cursor assistant has multiple reasoning signatures`；`thinking` 仍拼接所有 reasoning 块的文本。
+- **现象（issue #65）**：Cursor CLI / Kettu 会话启用任意 MCP server 时请求在准备阶段失败：`protocol error: duplicate MCP tool name after normalization: ...`，MCP 与 Kettu 工具整轮不可用。
+- **根因（issue #65）**：Cursor CLI 会把同一批 MCP 工具同时发送在 `AgentRunRequest.mcp_tools` 与 `RequestContext.tools` 中；`compile/context.rs::dynamic_mcp` 对 `direct.chain(contextual)` 逐项插入并在归一化名称重复时返回协议错误；不同原始名归一化碰撞（`.`/`/` 等转为 `_`）也会触发同一失败。
+- **修复（issue #65，`compile/context.rs`）**：按归一化名称先去重，保留先出现的定义（`request.mcp_tools` 优先，重复项在解析 schema 前跳过）；原始名称不同但归一化碰撞时 `warn`（`normalized` / `selected` / `skipped`）并保留第一个；空名称与缺失 `input_schema` 校验保持不变。
+- **验证**：`checkpoint/messages/tests.rs` 新增 4 项（issue #66 双签名 + tool-call 解码、双签名拼接 thinking 并往返编码、多个 BYOK envelope 仍拒绝、BYOK envelope 优先于 opaque）；`compile/context.rs` 新增 4 项（request/context 重复工具去重、归一化碰撞保留首个、重复项缺 schema 不报错、唯一工具缺 schema 仍拒绝）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全绿。

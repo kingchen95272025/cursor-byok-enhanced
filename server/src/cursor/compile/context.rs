@@ -622,12 +622,29 @@ pub fn dynamic_mcp(
         .iter()
         .flat_map(|tools| tools.mcp_tools.iter());
     let contextual = context.tools.iter();
-    let mut output = BTreeMap::new();
+    let mut output: BTreeMap<String, (pb::McpToolDefinition, ToolDefinition)> = BTreeMap::new();
     for wire in direct.chain(contextual) {
         if wire.name.is_empty() {
             return Err(Error::Protocol(
                 "MCP tool definition is missing name".into(),
             ));
+        }
+        let name = normalize_tool_name(&wire.name);
+        if let Some((existing, _)) = output.get(&name) {
+            // Cursor CLI sends the same MCP tools in `request.mcp_tools` and
+            // `RequestContext.tools`, and distinct raw names can collapse onto
+            // one normalized name. Keep the first definition (`request.mcp_tools`
+            // wins) instead of failing the whole run before the model is called
+            // (issue #65).
+            if existing.name != wire.name {
+                tracing::warn!(
+                    normalized = %name,
+                    selected = %existing.name,
+                    skipped = %wire.name,
+                    "MCP tool definitions collide after normalization; keeping the first definition"
+                );
+            }
+            continue;
         }
         let parameters = match wire.input_schema_json.as_deref() {
             Some(json) if !json.trim().is_empty() => serde_json::from_str(json)?,
@@ -636,20 +653,12 @@ pub fn dynamic_mcp(
             })?),
         };
         let parameters = normalize_mcp_parameters(&wire.name, parameters)?;
-        let name = normalize_tool_name(&wire.name);
         let definition = ToolDefinition {
             name: name.clone(),
             description: wire.description.clone(),
             parameters,
         };
-        if output
-            .insert(name.clone(), (wire.clone(), definition))
-            .is_some()
-        {
-            return Err(Error::Protocol(format!(
-                "duplicate MCP tool name after normalization: {name}"
-            )));
-        }
+        output.insert(name, (wire.clone(), definition));
     }
     Ok(output)
 }
@@ -903,6 +912,99 @@ mod tests {
         assert!(compact.contains("GetMcpTools"));
         assert!(compact.contains("large_206"));
         assert!(compact.contains("rest_273"));
+    }
+
+    fn mcp_wire_tool(name: &str, description: &str) -> pb::McpToolDefinition {
+        pb::McpToolDefinition {
+            name: name.into(),
+            description: description.into(),
+            input_schema_json: Some(
+                "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}}}".into(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    fn request_with_mcp_tools(tools: Vec<pb::McpToolDefinition>) -> pb::AgentRunRequest {
+        pb::AgentRunRequest {
+            mcp_tools: Some(pb::McpTools { mcp_tools: tools }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dynamic_mcp_dedupes_tools_repeated_between_request_and_context() {
+        let direct = mcp_wire_tool("kettu-read_kettu_guide", "direct definition");
+        let contextual = mcp_wire_tool("kettu-read_kettu_guide", "context definition");
+        let request = request_with_mcp_tools(vec![direct]);
+        let context = pb::RequestContext {
+            tools: vec![contextual],
+            ..Default::default()
+        };
+
+        let tools = dynamic_mcp(&request, &context).unwrap();
+        assert_eq!(tools.len(), 1);
+        let (wire, definition) = tools.get("kettu-read_kettu_guide").unwrap();
+        assert_eq!(wire.description, "direct definition");
+        assert_eq!(definition.description, "direct definition");
+        assert_eq!(definition.name, "kettu-read_kettu_guide");
+    }
+
+    #[test]
+    fn dynamic_mcp_keeps_first_definition_when_names_collide_after_normalization() {
+        let first = mcp_wire_tool("mcp.server/get", "first definition");
+        let second = mcp_wire_tool("mcp_server_get", "second definition");
+        let request = request_with_mcp_tools(vec![first]);
+        let context = pb::RequestContext {
+            tools: vec![second],
+            ..Default::default()
+        };
+
+        let tools = dynamic_mcp(&request, &context).unwrap();
+        assert_eq!(tools.len(), 1);
+        let (wire, definition) = tools.get("mcp_server_get").unwrap();
+        assert_eq!(wire.name, "mcp.server/get");
+        assert_eq!(definition.description, "first definition");
+    }
+
+    #[test]
+    fn dynamic_mcp_skips_duplicate_context_tool_before_parsing_schema() {
+        let direct = mcp_wire_tool("github-add_comment_to_pending_review", "direct");
+        let duplicate = pb::McpToolDefinition {
+            name: "github-add_comment_to_pending_review".into(),
+            description: "duplicate without schema".into(),
+            ..Default::default()
+        };
+        let request = request_with_mcp_tools(vec![direct]);
+        let context = pb::RequestContext {
+            tools: vec![duplicate],
+            ..Default::default()
+        };
+
+        let tools = dynamic_mcp(&request, &context).unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(
+            tools
+                .get("github-add_comment_to_pending_review")
+                .unwrap()
+                .1
+                .description,
+            "direct"
+        );
+    }
+
+    #[test]
+    fn dynamic_mcp_still_rejects_a_unique_tool_without_schema() {
+        let broken = pb::McpToolDefinition {
+            name: "broken-tool".into(),
+            ..Default::default()
+        };
+        let request = request_with_mcp_tools(vec![broken]);
+        let error = dynamic_mcp(&request, &pb::RequestContext::default()).unwrap_err();
+        assert!(
+            error.to_string().contains("missing input schema"),
+            "{error}"
+        );
     }
 
     #[test]

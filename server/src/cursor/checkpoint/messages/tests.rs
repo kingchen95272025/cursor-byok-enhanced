@@ -1,4 +1,5 @@
 //! Verifies stable checkpoint Message encoding and recovery behavior.
+use base64::Engine;
 use std::collections::HashSet;
 
 use serde_json::{json, Value};
@@ -276,6 +277,153 @@ fn opaque_cursor_reasoning_signature_round_trips_without_decoding() {
     let projected = project_messages(&[message]).unwrap();
     let encoded = wire_message(&projected[0], "model", None).unwrap();
     assert_eq!(encoded["content"][0]["signature"], signature);
+}
+
+#[test]
+fn multiple_opaque_reasoning_signatures_decode_without_failing_issue_66() {
+    let first = "opaque-signature-thinking";
+    let second = "opaque-signature-narration";
+    let wire = json!({
+        "role": "assistant",
+        "id": "1",
+        "content": [
+            {
+                "type": "reasoning",
+                "text": "",
+                "providerOptions": {"cursor": {"modelName": "claude-opus-5-5-high-fast"}},
+                "signature": first,
+            },
+            {
+                "type": "reasoning",
+                "text": "",
+                "providerOptions": {"cursor": {"modelName": "claude-opus-5-5-high-fast"}},
+                "signature": second,
+            },
+            {
+                "type": "tool-call",
+                "toolCallId": "toolu_1",
+                "toolName": "Shell",
+                "args": {"command": "ls"},
+            },
+        ],
+        "providerOptions": {
+            "cursor": {
+                "anthropicNativeContent": "[{\"type\":\"thinking\"},{\"type\":\"thinking\"},{\"type\":\"tool_use\"}]",
+            },
+        },
+    });
+    let message = decode(
+        serde_json::to_vec(&wire).unwrap().as_slice(),
+        "cursor-root:multi-signature".into(),
+    )
+    .unwrap();
+    let MessageContent::Assistant {
+        thinking,
+        replay_state,
+        tool_calls,
+        ..
+    } = &message.content
+    else {
+        panic!("expected assistant");
+    };
+    assert_eq!(thinking, "");
+    let replay_state = replay_state.as_ref().unwrap();
+    assert_eq!(replay_state.provider_kind, "cursor_opaque");
+    assert_eq!(replay_state.value, json!(first));
+    assert_eq!(tool_calls.len(), 1);
+    assert_eq!(tool_calls[0].call_id, "toolu_1");
+    assert_eq!(tool_calls[0].name, "Shell");
+}
+
+#[test]
+fn multiple_opaque_reasoning_signatures_round_trip_with_concatenated_thinking() {
+    let wire = json!({
+        "role": "assistant",
+        "id": "1",
+        "content": [
+            {"type": "reasoning", "text": "think", "signature": "opaque-1"},
+            {"type": "reasoning", "text": "narration", "signature": "opaque-2"},
+        ],
+    });
+    let message = decode(
+        serde_json::to_vec(&wire).unwrap().as_slice(),
+        "cursor-root:multi-reasoning".into(),
+    )
+    .unwrap();
+    let MessageContent::Assistant { thinking, .. } = &message.content else {
+        panic!("expected assistant");
+    };
+    assert_eq!(thinking, "thinknarration");
+    let projected = project_messages(&[message]).unwrap();
+    let encoded = wire_message(&projected[0], "model", None).unwrap();
+    let parts = encoded["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0]["text"], "thinknarration");
+    assert_eq!(parts[0]["signature"], "opaque-1");
+}
+
+#[test]
+fn multiple_byok_replay_envelopes_are_still_rejected() {
+    let envelope = |thinking: &str| {
+        let state = ProviderReplayState {
+            provider_kind: "anthropic".into(),
+            value: json!({"blocks":[{"type":"thinking","thinking":thinking,"signature":"sig"}]}),
+        };
+        format!(
+            "cursor-byok:v1:{}",
+            base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&state).unwrap())
+        )
+    };
+    let wire = json!({
+        "role": "assistant",
+        "id": "1",
+        "content": [
+            {"type": "reasoning", "text": "a", "signature": envelope("a")},
+            {"type": "reasoning", "text": "b", "signature": envelope("b")},
+        ],
+    });
+    let error = decode(
+        serde_json::to_vec(&wire).unwrap().as_slice(),
+        "cursor-root:two-envelopes".into(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("multiple reasoning signatures"),
+        "{error}"
+    );
+}
+
+#[test]
+fn byok_replay_envelope_wins_over_opaque_signature() {
+    let state = ProviderReplayState {
+        provider_kind: "anthropic".into(),
+        value: json!({"blocks":[{"type":"thinking","thinking":"","signature":"sig"}]}),
+    };
+    let envelope = format!(
+        "cursor-byok:v1:{}",
+        base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&state).unwrap())
+    );
+    for content in [
+        json!([
+            {"type": "reasoning", "text": "", "signature": "opaque"},
+            {"type": "reasoning", "text": "", "signature": envelope.clone()},
+        ]),
+        json!([
+            {"type": "reasoning", "text": "", "signature": envelope.clone()},
+            {"type": "reasoning", "text": "", "signature": "opaque"},
+        ]),
+    ] {
+        let wire = json!({"role": "assistant", "id": "1", "content": content});
+        let message = decode(
+            serde_json::to_vec(&wire).unwrap().as_slice(),
+            "cursor-root:mixed-signatures".into(),
+        )
+        .unwrap();
+        let MessageContent::Assistant { replay_state, .. } = &message.content else {
+            panic!("expected assistant");
+        };
+        assert_eq!(replay_state.as_ref(), Some(&state));
+    }
 }
 
 #[test]
