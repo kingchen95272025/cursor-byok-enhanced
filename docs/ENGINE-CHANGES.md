@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.65**，对应插件 `0.3.30`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.66**，对应插件 `0.3.31`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -201,7 +201,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.65
+  --version          → 输出 0.2.66
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -221,7 +221,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.65`。
+- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.66`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -692,3 +692,9 @@ is_background =
 - **存储（`store/runs.rs`）**：`Store::run_report(run_id)` 返回 `run`（`runs` 行：run_id、conversation_id、cursor_request_id、父 Run、run_kind/subagent_kind、status、provider_call_index、base/head checkpoint、失败分类/摘要与时间戳）、`invalidated`（`invalidated_generations`）、按 `provider_call_index` 排序的 `llm_calls`（复用 `llm_calls.rs::summary_from_row`；最多 500 条，超出标 `llm_calls_truncated`）、`tool_rounds` 与调用摘要（最多 200 条，只含 `call_index`/`call_id`/`name`/`status`/`has_result`/`result_is_error`/`has_argument_error`/`completed_at_ms`）、按 `cursor_request_id` 关联的 `cursor_trace`。**不返回**请求/响应正文、`arguments_json`、`result_content` 与 `assistant_json`，供桥接直接对外分享；默认库与轻量内存库（`Store::connect_lite`）共用同一查询。
 - **测试夹具**：`tests/support/fake_provider.rs` 新增 `push_delayed`（整段延迟）与 `push_paced`（逐事件间隔），供后续性能基线与故障注入使用；新增 `tests/support/write_counter.rs`（唯一编号模拟写入计数，`assert_once` / `assert_all_once`）；`tests/harness_support.rs` 冒烟验证夹具。
 - **验证**：新增 `tests/run_report.rs`（3 项：聚合字段与正文省略、HTTP 200/404、lite 内存库）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全绿（489 项）。
+
+### 4.28 取消时不再派发审批等待后返回的工具（issue #62 批次 2，0.2.66）
+
+- **现象**：Auto-Review 分类器挂起时发送 CancelAction，run 以 `canceled` 结束，但分类器超时后的 fail-closed 手动审批结果仍通过 `ExecServerMessage` 派发给客户端（可能执行已取消的旧操作）。
+- **修复**：`run/handle.rs` 新增 `RunHandle::cancellation_token()`；`cursor/tools/mod.rs` 的 `ToolDispatcher::start_batch` 增加 `cancelled: &(dyn Fn() -> bool + Send + Sync)`，在工具循环入口及 `review_call` 返回后检查取消，已取消则停止派发；`cursor/conversation/output.rs` 在派发工具批次前传入 run 取消令牌。分类器等待本身仍按其 deadline 结束（未改 classify 的取消语义）。
+- **测试**：`tests/auto_review.rs::cancel_while_the_auto_review_classifier_is_pending_stops_without_dispatching_tools`；批次 2 另新增 A1/A3/A4/B1/B2/B3/B5/B6/C3/C4 回归用例与 `assert_database_integrity`（共 14 项，引擎 503 项全绿）。

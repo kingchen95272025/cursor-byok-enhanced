@@ -186,6 +186,7 @@ async fn dynamic_mcp_uses_one_definition_for_stream_ui_exec_and_result() {
             &[],
             &definitions,
             &exec_context(),
+            &|| false,
         )
         .await
         .unwrap();
@@ -267,6 +268,7 @@ async fn call_mcp_tool_uses_the_request_descriptor_and_returns_client_errors_to_
                 "browser-use",
                 "browser_exec",
             ),
+            &|| false,
         )
         .await
         .unwrap();
@@ -332,6 +334,7 @@ async fn mcp_auth_uses_the_cursor_auth_interaction_without_a_tool_definition() {
             &[],
             &BTreeMap::new(),
             &exec_context(),
+            &|| false,
         )
         .await
         .unwrap();
@@ -396,6 +399,7 @@ async fn unknown_mcp_descriptor_returns_a_tool_error_without_client_discovery() 
             &[],
             &BTreeMap::new(),
             &exec_context(),
+            &|| false,
         )
         .await
         .unwrap();
@@ -442,6 +446,7 @@ async fn invalid_tool_arguments_complete_as_tool_errors() {
                 &[],
                 &BTreeMap::new(),
                 &exec_context(),
+                &|| false,
             )
             .await
             .unwrap();

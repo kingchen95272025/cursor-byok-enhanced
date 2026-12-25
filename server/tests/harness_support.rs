@@ -2,6 +2,8 @@
 //! matrix: delayed/paced fake provider streams and the unique-id write counter.
 #[path = "support/fake_provider.rs"]
 mod fake_provider;
+#[path = "support/fixtures.rs"]
+mod fixtures;
 #[path = "support/write_counter.rs"]
 mod write_counter;
 
@@ -82,4 +84,10 @@ fn write_counter_asserts_each_simulated_write_once() {
     duplicate.record("tool", "u-001");
     duplicate.record("tool", "u-001");
     assert!(std::panic::catch_unwind(|| duplicate.assert_once("tool", "u-001")).is_err());
+}
+
+#[tokio::test]
+async fn database_integrity_helper_accepts_a_clean_store() {
+    let (_directory, store) = fixtures::temp_store().await;
+    fixtures::assert_database_integrity(&store).await;
 }

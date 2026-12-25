@@ -90,6 +90,13 @@ impl RunHandle {
         self.phase.get()
     }
 
+    /// A clone of the Run's cancellation token. Output tasks use it to stop
+    /// dispatching tools whose verdict arrives after the user cancelled (the
+    /// classifier call itself keeps its own deadline).
+    pub fn cancellation_token(&self) -> CancellationToken {
+        self.cancellation.clone()
+    }
+
     pub async fn insert_messages(
         &self,
         event_id: String,

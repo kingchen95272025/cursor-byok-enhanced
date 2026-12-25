@@ -551,4 +551,36 @@ mod tests {
         );
         assert!(body_number.retryable);
     }
+
+    #[test]
+    fn rate_limited_and_server_errors_stay_retryable_while_forbidden_ones_fail_fast() {
+        for message in [
+            "OpenAI Chat 429 Too Many Requests: slow down",
+            "Anthropic 500 Internal Server Error: overloaded",
+            "Anthropic 503 Service Unavailable: try later",
+            "Anthropic 408 Request Timeout",
+        ] {
+            let result = failure(
+                RunFailure::Provider(message.into()),
+                String::new(),
+                String::new(),
+                None,
+            );
+            assert!(result.retryable, "{message} must be retryable");
+        }
+        for message in [
+            "OpenAI Chat 401 Unauthorized: bad key",
+            "Anthropic 403 Forbidden: no access",
+            "OpenAI Chat 404 Not Found: unknown model",
+            "Anthropic 422 Unprocessable Entity: bad body",
+        ] {
+            let result = failure(
+                RunFailure::Provider(message.into()),
+                String::new(),
+                String::new(),
+                None,
+            );
+            assert!(!result.retryable, "{message} must fail fast");
+        }
+    }
 }

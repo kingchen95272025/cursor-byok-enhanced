@@ -278,6 +278,103 @@ async fn forked_history_with_cursor_uint8array_image_root_reaches_the_model() {
     assert!(history.contains("look at this"));
 }
 
+/// Issue #62 B2: a long image history (two screenshots) continues across two
+/// text turns without KV fetches and without losing either image.
+#[tokio::test]
+async fn image_history_continues_across_two_turns_without_kv_fetches() {
+    let (_directory, store, provider, registry) = setup().await;
+    provider.push(finished_events());
+    provider.push(finished_events());
+    let system = serde_json::to_vec(&json!({
+        "role": "system",
+        "id": "system",
+        "content": "system prompt",
+    }))
+    .unwrap();
+    let first_image = serde_json::to_vec(&json!({
+        "role": "user",
+        "id": "user-image-1",
+        "content": [
+            {"type":"image", "image":{"__type":"Uint8Array","hex":"010203"}, "mimeType":"image/png"},
+            {"type":"text", "text":"first screenshot"},
+        ],
+    }))
+    .unwrap();
+    let second_image = serde_json::to_vec(&json!({
+        "role": "user",
+        "id": "user-image-2",
+        "content": [
+            {"type":"image", "image":{"__type":"Uint8Array","hex":"040506"}, "mimeType":"image/png"},
+            {"type":"text", "text":"second screenshot"},
+        ],
+    }))
+    .unwrap();
+    let system_id = BlobId::digest(&system);
+    let first_id = BlobId::digest(&first_image);
+    let second_id = BlobId::digest(&second_image);
+    let prefetched = prefetched_blobs(&[
+        (&system_id, &system),
+        (&first_id, &first_image),
+        (&second_id, &second_image),
+    ]);
+
+    let handle_one = registry.get_or_create("image-long-1").await.unwrap();
+    let mut output_one = handle_one.subscribe();
+    start(
+        &handle_one,
+        client_run(
+            "long-image-1",
+            Vec::new(),
+            Some(state_for(&[&system_id, &first_id, &second_id])),
+            prefetched.clone(),
+        ),
+    )
+    .await;
+    let (terminal_one, kv_one) = drive(&handle_one, &mut output_one, set_blob_ack).await;
+    assert!(terminal_one.get("error").is_none(), "{terminal_one}");
+    assert!(
+        !kv_one.iter().any(|kv| matches!(
+            kv.message,
+            Some(pb::kv_server_message::Message::GetBlobArgs(_))
+        )),
+        "prefetched image root Blobs must not trigger KV GET on the first turn"
+    );
+
+    // A second text-only follow-up over the same image history.
+    let handle_two = registry.get_or_create("image-long-2").await.unwrap();
+    let mut output_two = handle_two.subscribe();
+    start(
+        &handle_two,
+        client_run(
+            "long-image-2",
+            Vec::new(),
+            Some(state_for(&[&system_id, &first_id, &second_id])),
+            prefetched,
+        ),
+    )
+    .await;
+    let (terminal_two, kv_two) = drive(&handle_two, &mut output_two, set_blob_ack).await;
+    assert!(terminal_two.get("error").is_none(), "{terminal_two}");
+    assert!(
+        !kv_two.iter().any(|kv| matches!(
+            kv.message,
+            Some(pb::kv_server_message::Message::GetBlobArgs(_))
+        )),
+        "the continued image history must not trigger KV GET either"
+    );
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests
+        .iter()
+        .all(|request| has_history_image(&request.history)));
+    let history = serde_json::to_string(&requests[1].history).unwrap();
+    assert!(history.contains("first screenshot"));
+    assert!(history.contains("second screenshot"));
+    assert!(history.contains("follow up"));
+    fixtures::assert_database_integrity(&store).await;
+}
+
 fn malformed_image_state() -> (Vec<pb::PreFetchedBlob>, pb::ConversationStateStructure) {
     let system = serde_json::to_vec(&json!({
         "role": "system",

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.66 — 2026-12-25
+
+- **修复（issue #62 批次 2：取消后不再派发审批等待的超时结果）**：
+  - **根因**：Auto-Review 分类器挂起期间收到 CancelAction，run 正常以 `canceled` 结束，但分类器仍在等待（既有默认 15 秒超时）；超时后 fail-closed 手动审批结果继续走 `ToolDispatcher::start_batch` 派发 `ExecServerMessage`，已取消的旧操作仍可能到达客户端执行。
+  - **修复**：`run/handle.rs` 新增 `RunHandle::cancellation_token()`（克隆 run 取消令牌）；`cursor/tools/mod.rs` 的 `start_batch` 新增 `cancelled: &(dyn Fn() -> bool + Send + Sync)`，在工具循环入口与 `review_call` 返回后检查取消，已取消即中止本批派发；`cursor/conversation/output.rs` 在派发工具批次前取 run 取消令牌传入（`tools/mod.rs` 与 `tests/tool_round.rs` 现有调用同步补 `&|| false`）。分类器等待本身仍按其 deadline 结束。
+  - **测试**：`tests/auto_review.rs::cancel_while_the_auto_review_classifier_is_pending_stops_without_dispatching_tools`（分类器 1 秒超时；取消后 run 为 `canceled` 且无 exec 派发）。
+- **测试与夹具（issue #62 批次 2：P0 跨层回归进 PR CI）**：
+  - 新增：A1 `conversation_delivery::concurrent_sessions_keep_numbered_followups_isolated`（两会话编号 follow-up 各恰一次、不串上下文）、A3 `resume_and_cancel` 取消结算用例接入 `WriteCounter`（执行恰一次、恢复不重放）、A4 `error_lifecycle::cancel_during_generation_then_resending_the_message_completes_fresh`、B1/B3 `compaction::compacted_history_survives_follow_up_and_a_store_reopen`、B2 `image_history::image_history_continues_across_two_turns_without_kv_fetches`（双图两轮续聊）、B5 `checkpoint_recovery::pending_tool_round_resumes_after_the_store_is_reopened`、B6 `store/migrations::upgrade_after_an_interrupted_migration_stage_completes_and_keeps_rows`、C3 `error_lifecycle` 429 重试与 401 快速失败（`model_cycle` 单测补 429/5xx/408 可重试、401/403/404/422 快速失败）、C4 `provider/event` 单测与 `heartbeat_only_streams_do_not_produce_a_visible_response`；`tests/support/fixtures.rs` 新增 `assert_database_integrity`（`foreign_key_check` + `quick_check` + 悬空 `blob_edges`）并接入新增用例。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全绿（503 项）。
+- 版本号升至 0.2.66。
+
 ## 0.2.65 — 2026-12-25
 
 - **新增（issue #62 批次 1：按 Run ID 导出诊断数据）**：

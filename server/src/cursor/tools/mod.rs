@@ -101,6 +101,7 @@ impl ToolDispatcher {
         messages: &[CanonicalMessage],
         dynamic_mcp: &BTreeMap<String, pb::McpToolDefinition>,
         context: &ExecContext,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<Vec<DispatchedTool>> {
         let first_tool_index = current_turn_step_count(messages)
             + usize::from(!state.response_thinking.is_empty())
@@ -108,6 +109,12 @@ impl ToolDispatcher {
             + 1;
         let mut dispatched = Vec::new();
         for (position, call) in calls.iter().enumerate() {
+            // A cancel action can land while an Auto-Review verdict is still
+            // pending; once it has, neither the reviewed call nor any later
+            // call of this batch may be dispatched.
+            if cancelled() {
+                break;
+            }
             if state.completed.contains(&call.call_id) {
                 continue;
             }
@@ -129,6 +136,9 @@ impl ToolDispatcher {
                 }
             };
             let review = self.review_call(call, dynamic_mcp, context, messages).await;
+            if cancelled() {
+                break;
+            }
             if let Some(path) = edit_path {
                 let next = self.edit_schedule.lock().await.start_or_defer(
                     path,
@@ -690,6 +700,7 @@ mod tests {
                 &messages,
                 &BTreeMap::new(),
                 &auto_review_context(),
+                &|| false,
             )
             .await
             .unwrap();
@@ -822,6 +833,7 @@ mod tests {
                 &messages,
                 &BTreeMap::new(),
                 &context,
+                &|| false,
             )
             .await
             .unwrap();

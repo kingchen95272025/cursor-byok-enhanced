@@ -553,6 +553,203 @@ fn official_payload(decision: agent::SmartModeClassifierDecision, reason: Option
     .encode_to_vec()
 }
 
+#[tokio::test]
+async fn cancel_while_the_auto_review_classifier_is_pending_stops_without_dispatching_tools() {
+    let (_directory, store) = fixtures::temp_store().await;
+    add_classifier_model(&store).await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "model-call".into(),
+        },
+        ModelEvent::ToolCallStart {
+            index: 0,
+            call_id: "call-shell".into(),
+            name: "Shell".into(),
+        },
+        ModelEvent::ToolCallArgumentsDelta {
+            index: 0,
+            delta: "{\"command\":\"echo review-pending\",\"working_directory\":\"/repo\"}".into(),
+        },
+        ModelEvent::ToolCallEnd { index: 0 },
+        ModelEvent::Done(FinishReason::ToolUse),
+    ]);
+    provider.push_pending(); // the classifier verdict never arrives in time
+    let registry = TransportRegistry::new(store, Arc::new(provider.clone()), test_assets());
+    registry.set_auto_review(AutoReviewConfig {
+        mode: AutoReviewMode::Magpie,
+        model: "group/classifier".into(),
+        magpie_timeout_seconds: 1,
+        retry_once: false,
+        ..AutoReviewConfig::default()
+    });
+    let handle = registry.get_or_create("pending-review-run").await.unwrap();
+    let mut output = handle.subscribe();
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(agent::AgentClientMessage {
+                message: Some(agent::agent_client_message::Message::RunRequest(
+                    agent::AgentRunRequest {
+                        action: Some(agent::ConversationAction {
+                            action: Some(agent::conversation_action::Action::UserMessageAction(
+                                agent::UserMessageAction {
+                                    user_message: Some(agent::UserMessage {
+                                        text: "run echo".into(),
+                                        message_id: "review-user".into(),
+                                        mode: agent::AgentMode::Agent as i32,
+                                        ..Default::default()
+                                    }),
+                                    request_context: Some(agent::RequestContext {
+                                        env: Some(agent::RequestContextEnv {
+                                            workspace_paths: vec!["/repo".into()],
+                                            shell: "/bin/bash".into(),
+                                            smart_mode_classifier_auto_mode_enabled: Some(true),
+                                            ..Default::default()
+                                        }),
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                },
+                            )),
+                            ..Default::default()
+                        }),
+                        conversation_state: Some(agent::ConversationStateStructure::default()),
+                        conversation_id: Some("review-conversation".into()),
+                        run_id: Some("pending-review-run".into()),
+                        requested_model: Some(agent::RequestedModel {
+                            model_id: "test-model".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )),
+            }),
+        })
+        .await
+        .unwrap();
+
+    let mut seqno = 1i64;
+    let mut saw_exec = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while provider.requests().len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the pending classifier call did not start"
+        );
+        if let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(20), output.recv()).await
+        {
+            let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+            if flags & connect::END_STREAM_FLAG == 0 {
+                let message = agent::AgentServerMessage::decode(payload).unwrap();
+                match message.message {
+                    Some(agent::agent_server_message::Message::KvServerMessage(kv)) => {
+                        handle
+                            .command(TransportCommand::Append {
+                                seqno,
+                                message: Box::new(agent::AgentClientMessage {
+                                    message: Some(
+                                        agent::agent_client_message::Message::KvClientMessage(
+                                            agent::KvClientMessage {
+                                                id: kv.id,
+                                                message: Some(
+                                                    agent::kv_client_message::Message::SetBlobResult(
+                                                        agent::SetBlobResult { error: None },
+                                                    ),
+                                                ),
+                                            },
+                                        ),
+                                    ),
+                                }),
+                            })
+                            .await
+                            .unwrap();
+                        seqno += 1;
+                    }
+                    Some(agent::agent_server_message::Message::ExecServerMessage(_)) => {
+                        saw_exec = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(
+        !saw_exec,
+        "no tool may be dispatched before the review verdict"
+    );
+
+    // Stop while the classifier still waits for its verdict.
+    let canceller = registry.get_or_create("pending-review-run").await.unwrap();
+    canceller
+        .command(TransportCommand::Append {
+            seqno,
+            message: Box::new(agent::AgentClientMessage {
+                message: Some(agent::agent_client_message::Message::ConversationAction(
+                    agent::ConversationAction {
+                        action: Some(agent::conversation_action::Action::CancelAction(
+                            agent::CancelAction::default(),
+                        )),
+                        ..Default::default()
+                    },
+                )),
+            }),
+        })
+        .await
+        .unwrap();
+    seqno += 1;
+    let terminal = loop {
+        let frame = tokio::time::timeout(Duration::from_secs(8), output.recv())
+            .await
+            .expect("run stream must terminate")
+            .expect("output stays open");
+        let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+        if flags & connect::END_STREAM_FLAG != 0 {
+            break serde_json::from_slice::<serde_json::Value>(&payload).unwrap();
+        }
+        let message = agent::AgentServerMessage::decode(payload).unwrap();
+        match message.message {
+            Some(agent::agent_server_message::Message::KvServerMessage(kv)) => {
+                handle
+                    .command(TransportCommand::Append {
+                        seqno,
+                        message: Box::new(agent::AgentClientMessage {
+                            message: Some(agent::agent_client_message::Message::KvClientMessage(
+                                agent::KvClientMessage {
+                                    id: kv.id,
+                                    message: Some(
+                                        agent::kv_client_message::Message::SetBlobResult(
+                                            agent::SetBlobResult { error: None },
+                                        ),
+                                    ),
+                                },
+                            )),
+                        }),
+                    })
+                    .await
+                    .unwrap();
+                seqno += 1;
+            }
+            Some(agent::agent_server_message::Message::ExecServerMessage(_)) => saw_exec = true,
+            _ => {}
+        }
+    };
+    assert_eq!(terminal["error"]["code"], "canceled");
+    assert!(
+        !saw_exec,
+        "a cancelled pending review must not dispatch the tool"
+    );
+
+    // The classifier timeout (1s) cannot start anything after the cancel.
+    assert_eq!(
+        provider.requests().len(),
+        2,
+        "no follow-up model call after the cancel"
+    );
+    assert!(!saw_exec);
+}
+
 /// Spawns a local fake Cursor upstream for `ClassifyAgentAutoReview` and
 /// records the `attempt_index` of every request it receives.
 async fn spawn_official_upstream(

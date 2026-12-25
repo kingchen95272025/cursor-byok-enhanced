@@ -512,4 +512,93 @@ mod tests {
                 if stage == "0006 rename revisions to checkpoints"
         ));
     }
+
+    #[tokio::test]
+    async fn upgrade_after_an_interrupted_migration_stage_completes_and_keeps_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = directory.path().join("interrupted-upgrade.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&database_path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        // Stop at migration 8, as if an older engine was interrupted mid-upgrade,
+        // and seed a conversation in the schema of that point in time.
+        let historical = migrator_with_line_endings(MigrationLineEndings::Lf);
+        let first_eight = Migrator {
+            migrations: Cow::Owned(historical.iter().take(8).cloned().collect()),
+            ..Migrator::DEFAULT
+        };
+        first_eight.run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO conversations(conversation_id, updated_at_ms)
+             VALUES ('kept-conversation', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO conversation_checkpoints(
+                conversation_id, parent_checkpoint_id, state_digest, created_at_ms
+             ) VALUES ('kept-conversation', NULL, zeroblob(32), 2)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO messages(
+                conversation_id, message_id, role, origin, payload_json, created_at_ms
+             ) VALUES ('kept-conversation', 'kept-message', 'user', 'user', '{}', 3)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // The next start continues from the checkpoint without losing rows.
+        run(&pool, &database_path, false).await.unwrap();
+
+        let versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            versions,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        );
+        let conversations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM conversations WHERE conversation_id = 'kept-conversation'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let messages: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id = 'kept-conversation'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((conversations, messages), (1, 1));
+        let preset_columns: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('model_configs')
+             WHERE name IN ('preset_context', 'preset_effort', 'preset_fast')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(preset_columns, 3);
+        let violations: Vec<(String, Option<i64>, String, i64)> =
+            sqlx::query_as("PRAGMA foreign_key_check")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(
+            violations.is_empty(),
+            "foreign key violations: {violations:?}"
+        );
+    }
 }

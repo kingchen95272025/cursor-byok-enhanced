@@ -14,7 +14,7 @@ use cursor_server::{
         proto::{agent::v1 as pb, aiserver::v1 as ai},
     },
     cursor::{TransportCommand, TransportParent, TransportRegistry},
-    model::{MessageContent, Role},
+    model::{MessageContent, Role, Usage},
     provider::{FinishReason, ModelEvent},
     Error,
 };
@@ -774,4 +774,362 @@ fn kv_ack(id: u32) -> pb::AgentClientMessage {
             },
         )),
     }
+}
+
+fn classified_run(
+    conversation_id: &str,
+    run_id: &str,
+    message_id: &str,
+    text: &str,
+) -> pb::AgentClientMessage {
+    pb::AgentClientMessage {
+        message: Some(pb::agent_client_message::Message::RunRequest(
+            pb::AgentRunRequest {
+                action: Some(pb::ConversationAction {
+                    action: Some(pb::conversation_action::Action::UserMessageAction(
+                        pb::UserMessageAction {
+                            user_message: Some(pb::UserMessage {
+                                text: text.into(),
+                                message_id: message_id.into(),
+                                mode: pb::AgentMode::Agent as i32,
+                                ..Default::default()
+                            }),
+                            request_context: Some(pb::RequestContext::default()),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                }),
+                conversation_id: Some(conversation_id.into()),
+                run_id: Some(run_id.into()),
+                requested_model: Some(pb::RequestedModel {
+                    model_id: "test-model".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )),
+    }
+}
+
+/// Drives one run stream to its terminal frame: answers KV blob requests,
+/// accumulates visible text and reports whether a tool exec was dispatched.
+async fn collect_run(
+    handle: &cursor_server::cursor::TransportHandle,
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>,
+    seqno: &mut i64,
+) -> (String, serde_json::Value, bool) {
+    let mut text = String::new();
+    let mut saw_exec = false;
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(60), output.recv())
+            .await
+            .unwrap()
+            .expect("RunSSE closed before EndStream");
+        let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+        if flags & connect::END_STREAM_FLAG != 0 {
+            return (text, serde_json::from_slice(&payload).unwrap(), saw_exec);
+        }
+        let server = pb::AgentServerMessage::decode(payload).unwrap();
+        match server.message {
+            Some(pb::agent_server_message::Message::KvServerMessage(kv)) => {
+                handle
+                    .command(TransportCommand::Append {
+                        seqno: *seqno,
+                        message: Box::new(kv_ack(kv.id)),
+                    })
+                    .await
+                    .unwrap();
+                *seqno += 1;
+            }
+            Some(pb::agent_server_message::Message::InteractionUpdate(update)) => {
+                if let Some(pb::interaction_update::Message::TextDelta(delta)) = update.message {
+                    text.push_str(&delta.text);
+                }
+            }
+            Some(pb::agent_server_message::Message::ExecServerMessage(_)) => saw_exec = true,
+            _ => {}
+        }
+    }
+}
+
+fn prompt_registry(
+    store: cursor_server::store::Store,
+    provider: fake_provider::FakeProvider,
+) -> TransportRegistry {
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    TransportRegistry::new(store, Arc::new(provider), PromptCompiler::new(assets))
+}
+
+#[tokio::test]
+async fn rate_limited_provider_retries_once_and_completes() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push_error(Error::Provider(
+        "OpenAI Chat 429 Too Many Requests: slow down".into(),
+    ));
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "after-429".into(),
+        },
+        ModelEvent::TextStart,
+        ModelEvent::TextDelta("recovered after 429".into()),
+        ModelEvent::TextEnd,
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    let registry = prompt_registry(store.clone(), provider.clone());
+    let handle = registry
+        .get_or_create("rate-limited-request")
+        .await
+        .unwrap();
+    let mut output = handle.subscribe();
+    let mut seqno = 1i64;
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(classified_run(
+                "rate-limited-conversation",
+                "rate-limited-request",
+                "rate-user",
+                "hello",
+            )),
+        })
+        .await
+        .unwrap();
+
+    let (text, terminal, saw_exec) = collect_run(&handle, &mut output, &mut seqno).await;
+    assert!(!saw_exec);
+    assert!(terminal.get("error").is_none(), "{terminal}");
+    assert_eq!(text, "recovered after 429");
+    assert_eq!(provider.requests().len(), 2, "a 429 must be retried once");
+    fixtures::assert_database_integrity(&store).await;
+}
+
+#[tokio::test]
+async fn rejected_provider_request_fails_fast_without_retry() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    // Only one response is configured: an unexpected retry would panic.
+    provider.push_error(Error::Provider(
+        "OpenAI Chat 401 Unauthorized: invalid api key".into(),
+    ));
+    let registry = prompt_registry(store.clone(), provider.clone());
+    let handle = registry
+        .get_or_create("rejected-provider-request")
+        .await
+        .unwrap();
+    let mut output = handle.subscribe();
+    let mut seqno = 1i64;
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(classified_run(
+                "rejected-provider-conversation",
+                "rejected-provider-request",
+                "rejected-user",
+                "hello",
+            )),
+        })
+        .await
+        .unwrap();
+
+    let (text, terminal, _) = collect_run(&handle, &mut output, &mut seqno).await;
+    assert!(text.is_empty());
+    assert_eq!(terminal["error"]["code"], "unavailable");
+    let detail = &terminal["error"]["details"][0];
+    let encoded = detail["value"].as_str().unwrap();
+    let decoded =
+        ai::ErrorDetails::decode(STANDARD_NO_PAD.decode(encoded).unwrap().as_slice()).unwrap();
+    let custom = decoded.details.unwrap();
+    // `is_retryable` on the wire is the client's manual-retry hint and stays
+    // true; the fail-fast policy is the engine's own (one provider call).
+    assert_eq!(custom.title, "Provider Error");
+    assert!(
+        custom.detail.contains("401"),
+        "the upstream rejection must be visible: {}",
+        custom.detail
+    );
+    assert_eq!(provider.requests().len(), 1, "401 must not retry");
+    fixtures::assert_database_integrity(&store).await;
+}
+
+#[tokio::test]
+async fn heartbeat_only_streams_do_not_produce_a_visible_response() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    // Transport markers, usage and completion without any content: none of
+    // these is a valid response (see provider::is_valid_response_event).
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "heartbeat-1".into(),
+        },
+        ModelEvent::TextStart,
+        ModelEvent::TextEnd,
+        ModelEvent::Usage(Usage::default()),
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "content-1".into(),
+        },
+        ModelEvent::TextStart,
+        ModelEvent::TextDelta("visible".into()),
+        ModelEvent::TextEnd,
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    let registry = prompt_registry(store.clone(), provider.clone());
+
+    let handle = registry.get_or_create("heartbeat-request").await.unwrap();
+    let mut output = handle.subscribe();
+    let mut seqno = 1i64;
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(classified_run(
+                "heartbeat-conversation",
+                "heartbeat-request",
+                "heartbeat-user",
+                "hello",
+            )),
+        })
+        .await
+        .unwrap();
+    let (text, terminal, _) = collect_run(&handle, &mut output, &mut seqno).await;
+    assert!(terminal.get("error").is_none(), "{terminal}");
+    assert_eq!(text, "", "markers, usage and done must not become text");
+
+    let handle = registry.get_or_create("content-request").await.unwrap();
+    let mut output = handle.subscribe();
+    let mut seqno = 1i64;
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(classified_run(
+                "content-conversation",
+                "content-request",
+                "content-user",
+                "hello",
+            )),
+        })
+        .await
+        .unwrap();
+    let (text, terminal, _) = collect_run(&handle, &mut output, &mut seqno).await;
+    assert!(terminal.get("error").is_none(), "{terminal}");
+    assert_eq!(text, "visible");
+    assert_eq!(provider.requests().len(), 2);
+    fixtures::assert_database_integrity(&store).await;
+}
+
+#[tokio::test]
+async fn cancel_during_generation_then_resending_the_message_completes_fresh() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push_pending(); // first attempt waits for the provider
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "after-cancel".into(),
+        },
+        ModelEvent::TextStart,
+        ModelEvent::TextDelta("fresh answer".into()),
+        ModelEvent::TextEnd,
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    let registry = prompt_registry(store.clone(), provider.clone());
+    let handle = registry.get_or_create("cancel-request").await.unwrap();
+    let mut output = handle.subscribe();
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(classified_run(
+                "cancel-conversation",
+                "cancel-request",
+                "cancel-user",
+                "hello",
+            )),
+        })
+        .await
+        .unwrap();
+    let mut seqno = 1i64;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while provider.requests().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "provider call did not start"
+        );
+        if let Ok(Some(frame)) =
+            tokio::time::timeout(tokio::time::Duration::from_millis(20), output.recv()).await
+        {
+            let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+            if flags & connect::END_STREAM_FLAG == 0 {
+                let server = pb::AgentServerMessage::decode(payload).unwrap();
+                if let Some(pb::agent_server_message::Message::KvServerMessage(kv)) = server.message
+                {
+                    handle
+                        .command(TransportCommand::Append {
+                            seqno,
+                            message: Box::new(kv_ack(kv.id)),
+                        })
+                        .await
+                        .unwrap();
+                    seqno += 1;
+                }
+            }
+        }
+    }
+    // Cancel while the response is pending (the stream is still open).
+    let canceller = registry.get_or_create("cancel-request").await.unwrap();
+    canceller
+        .command(TransportCommand::Append {
+            seqno,
+            message: Box::new(pb::AgentClientMessage {
+                message: Some(pb::agent_client_message::Message::ConversationAction(
+                    pb::ConversationAction {
+                        action: Some(pb::conversation_action::Action::CancelAction(
+                            pb::CancelAction::default(),
+                        )),
+                        ..Default::default()
+                    },
+                )),
+            }),
+        })
+        .await
+        .unwrap();
+    seqno += 1;
+    let (_, terminal, _) = collect_run(&handle, &mut output, &mut seqno).await;
+    assert_eq!(terminal["error"]["code"], "canceled");
+
+    // Resending the same message starts a fresh run and a fresh provider call.
+    let retry = registry
+        .get_or_create("cancel-retry-request")
+        .await
+        .unwrap();
+    let mut retry_output = retry.subscribe();
+    let mut retry_seqno = 1i64;
+    retry
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(classified_run(
+                "cancel-conversation",
+                "cancel-retry-request",
+                "cancel-user",
+                "hello",
+            )),
+        })
+        .await
+        .unwrap();
+    let (text, terminal, saw_exec) = collect_run(&retry, &mut retry_output, &mut retry_seqno).await;
+    assert!(!saw_exec);
+    assert!(terminal.get("error").is_none(), "{terminal}");
+    assert_eq!(text, "fresh answer");
+    assert_eq!(
+        provider.requests().len(),
+        2,
+        "the resent message must reach the provider again"
+    );
+    fixtures::assert_database_integrity(&store).await;
 }

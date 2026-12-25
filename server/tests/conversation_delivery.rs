@@ -3,6 +3,8 @@
 mod fake_provider;
 #[path = "support/fixtures.rs"]
 mod fixtures;
+#[path = "support/write_counter.rs"]
+mod write_counter;
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -996,6 +998,217 @@ async fn steer_followups_then_background_shell_completion_keeps_order() {
     );
     assert!(second_user.message_id.starts_with("background-completed:"));
     assert!(second_user.text.contains(SHELL_FOLLOW_UP));
+}
+
+/// Issue #62 A1: numbered follow-ups from two sessions must each be appended
+/// exactly once and never cross into the other session's model context.
+#[tokio::test]
+async fn concurrent_sessions_keep_numbered_followups_isolated() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push_pending(); // A call 1, interrupted by u-a1
+    provider.push_pending(); // A call 2, interrupted by u-a2
+    provider.push(stop_response("a-final", "conclusion a"));
+    provider.push_pending(); // B call 1, interrupted by u-b1
+    provider.push(stop_response("b-final", "conclusion b"));
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+    let writes = write_counter::WriteCounter::default();
+
+    // Session A: two numbered follow-ups while the model call is pending.
+    let handle_a = registry.get_or_create("session-a-request").await.unwrap();
+    let mut output_a = handle_a.subscribe();
+    let mut seqno_a = 1i64;
+    let mut events_a = Vec::new();
+    let mut blobs_a: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut state_a: Option<pb::ConversationStateStructure> = None;
+    handle_a
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(user_run(
+                "session-a-request",
+                "session-a-conversation",
+                "start",
+                "a-user",
+            )),
+        })
+        .await
+        .unwrap();
+    wait_for_provider_requests(
+        &provider,
+        1,
+        &handle_a,
+        &mut output_a,
+        &mut seqno_a,
+        &mut events_a,
+        &mut blobs_a,
+        &mut state_a,
+    )
+    .await;
+    append_client_message(
+        &handle_a,
+        &mut seqno_a,
+        inject_followup("inject-a1", "session-a-request", "first follow-up", "u-a1"),
+    )
+    .await;
+    wait_for_provider_requests(
+        &provider,
+        2,
+        &handle_a,
+        &mut output_a,
+        &mut seqno_a,
+        &mut events_a,
+        &mut blobs_a,
+        &mut state_a,
+    )
+    .await;
+    append_client_message(
+        &handle_a,
+        &mut seqno_a,
+        inject_followup("inject-a2", "session-a-request", "second follow-up", "u-a2"),
+    )
+    .await;
+    wait_for_provider_requests(
+        &provider,
+        3,
+        &handle_a,
+        &mut output_a,
+        &mut seqno_a,
+        &mut events_a,
+        &mut blobs_a,
+        &mut state_a,
+    )
+    .await;
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), output_a.recv())
+            .await
+            .unwrap()
+            .expect("RunSSE closed before EndStream");
+        if !consume_run_frame(
+            &handle_a,
+            &mut seqno_a,
+            &frame,
+            &mut events_a,
+            &mut blobs_a,
+            &mut state_a,
+        )
+        .await
+        {
+            break;
+        }
+    }
+    for event in &events_a {
+        if let Some(rest) = event.strip_prefix("appended:") {
+            writes.record("inject-a", rest.split(':').next().unwrap_or(""));
+        }
+    }
+
+    // Session B: one numbered follow-up while its model call is pending.
+    let handle_b = registry.get_or_create("session-b-request").await.unwrap();
+    let mut output_b = handle_b.subscribe();
+    let mut seqno_b = 1i64;
+    let mut events_b = Vec::new();
+    let mut blobs_b: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut state_b: Option<pb::ConversationStateStructure> = None;
+    handle_b
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(user_run(
+                "session-b-request",
+                "session-b-conversation",
+                "start",
+                "b-user",
+            )),
+        })
+        .await
+        .unwrap();
+    wait_for_provider_requests(
+        &provider,
+        4,
+        &handle_b,
+        &mut output_b,
+        &mut seqno_b,
+        &mut events_b,
+        &mut blobs_b,
+        &mut state_b,
+    )
+    .await;
+    append_client_message(
+        &handle_b,
+        &mut seqno_b,
+        inject_followup("inject-b1", "session-b-request", "only follow-up", "u-b1"),
+    )
+    .await;
+    wait_for_provider_requests(
+        &provider,
+        5,
+        &handle_b,
+        &mut output_b,
+        &mut seqno_b,
+        &mut events_b,
+        &mut blobs_b,
+        &mut state_b,
+    )
+    .await;
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), output_b.recv())
+            .await
+            .unwrap()
+            .expect("RunSSE closed before EndStream");
+        if !consume_run_frame(
+            &handle_b,
+            &mut seqno_b,
+            &frame,
+            &mut events_b,
+            &mut blobs_b,
+            &mut state_b,
+        )
+        .await
+        {
+            break;
+        }
+    }
+    for event in &events_b {
+        if let Some(rest) = event.strip_prefix("appended:") {
+            writes.record("inject-b", rest.split(':').next().unwrap_or(""));
+        }
+    }
+
+    // Each numbered follow-up was appended exactly once to its own session.
+    writes.assert_all_once("inject-a", &["u-a1", "u-a2"]);
+    writes.assert_all_once("inject-b", &["u-b1"]);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 5);
+    let history = |index: usize| serde_json::to_string(&requests[index].history).unwrap();
+    let a_final = history(2);
+    assert!(
+        a_final.contains("first follow-up") && a_final.contains("second follow-up"),
+        "both numbered follow-ups reach A's model context"
+    );
+    assert!(
+        !a_final.contains("only follow-up"),
+        "B's follow-up must not leak into A's model context"
+    );
+    let b_final = history(4);
+    assert!(
+        b_final.contains("only follow-up"),
+        "B's follow-up reaches B's model context"
+    );
+    assert!(
+        !b_final.contains("first follow-up") && !b_final.contains("second follow-up"),
+        "A's follow-ups must not leak into B's model context"
+    );
+    fixtures::assert_database_integrity(&store).await;
 }
 
 fn user_run(

@@ -14,7 +14,7 @@ use cursor_server::{
     },
     model::ToolRoundId,
     provider::{FinishReason, ModelEvent},
-    store::{BlobEdge, BlobId},
+    store::{BlobEdge, BlobId, Store},
 };
 use prost::Message;
 
@@ -463,6 +463,159 @@ async fn eligible_pending_checkpoint_resumes_tools_before_the_next_model_call() 
         saw_completed_read,
         "settled Turn must keep the typed result"
     );
+}
+
+#[tokio::test]
+async fn pending_tool_round_resumes_after_the_store_is_reopened() {
+    let (directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "model-1".into(),
+        },
+        ModelEvent::ToolCallStart {
+            index: 0,
+            call_id: "read-1".into(),
+            name: "Read".into(),
+        },
+        ModelEvent::ToolCallArgumentsDelta {
+            index: 0,
+            delta: "{\"path\":\"/tmp/a\"}".into(),
+        },
+        ModelEvent::ToolCallEnd { index: 0 },
+        ModelEvent::Done(FinishReason::ToolUse),
+    ]);
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "model-2".into(),
+        },
+        ModelEvent::TextStart,
+        ModelEvent::TextDelta("resumed after reopen".into()),
+        ModelEvent::TextEnd,
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+    let first = registry.get_or_create("first-run").await.unwrap();
+    let mut first_output = first.subscribe();
+    first
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(start_request()),
+        })
+        .await
+        .unwrap();
+    let mut first_seqno = 1;
+    let staged = loop {
+        let server = next_message(&mut first_output).await;
+        match server.message {
+            Some(pb::agent_server_message::Message::KvServerMessage(kv)) => {
+                acknowledge(&first, &mut first_seqno, kv.id).await;
+            }
+            Some(pb::agent_server_message::Message::ConversationCheckpointUpdate(state))
+                if state.pending_tool_calls.len() == 1 =>
+            {
+                break state;
+            }
+            _ => {}
+        }
+    };
+    first.disconnect().await;
+
+    // Process restart: close the store pool and reopen the same database file.
+    store.pool().close().await;
+    let url = format!("sqlite://{}", directory.path().join("test.db").display());
+    let reopened = Store::connect(&url).await.unwrap();
+    let reopened_assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let reopened_registry = TransportRegistry::new(
+        reopened.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(reopened_assets),
+    );
+
+    let resumed = reopened_registry
+        .get_or_create("resumed-after-reopen")
+        .await
+        .unwrap();
+    let mut resumed_output = resumed.subscribe();
+    let mut resumed_seqno = 1;
+    resumed
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(resume_request(staged)),
+        })
+        .await
+        .unwrap();
+    let exec_id = loop {
+        let server = next_message(&mut resumed_output).await;
+        match server.message {
+            Some(pb::agent_server_message::Message::KvServerMessage(kv)) => {
+                acknowledge(&resumed, &mut resumed_seqno, kv.id).await;
+            }
+            Some(pb::agent_server_message::Message::ExecServerMessage(exec)) => break exec.id,
+            _ => {}
+        }
+    };
+    assert_eq!(
+        provider.requests().len(),
+        1,
+        "resume must execute the pending batch before calling the model"
+    );
+    resumed
+        .command(TransportCommand::Append {
+            seqno: resumed_seqno,
+            message: Box::new(read_result(exec_id)),
+        })
+        .await
+        .unwrap();
+    resumed_seqno += 1;
+
+    let mut text = String::new();
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), resumed_output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+        if flags & connect::END_STREAM_FLAG != 0 {
+            let end: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert!(end.get("error").is_none(), "{end}");
+            break;
+        }
+        let server = pb::AgentServerMessage::decode(payload).unwrap();
+        match server.message {
+            Some(pb::agent_server_message::Message::KvServerMessage(kv)) => {
+                acknowledge(&resumed, &mut resumed_seqno, kv.id).await;
+            }
+            Some(pb::agent_server_message::Message::InteractionUpdate(update)) => {
+                if let Some(pb::interaction_update::Message::TextDelta(delta)) = update.message {
+                    text.push_str(&delta.text);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        provider.requests().len(),
+        2,
+        "the settled tool round continues with the model"
+    );
+    assert_eq!(text, "resumed after reopen");
+    fixtures::assert_database_integrity(&reopened).await;
 }
 
 #[tokio::test]

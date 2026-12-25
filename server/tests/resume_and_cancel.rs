@@ -4,6 +4,8 @@
 mod fake_provider;
 #[path = "support/fixtures.rs"]
 mod fixtures;
+#[path = "support/write_counter.rs"]
+mod write_counter;
 
 use std::{sync::Arc, time::Duration};
 
@@ -859,6 +861,7 @@ async fn cancel_settles_pending_round_and_stale_resume_skips_replay() {
     provider.push(stop_response("call-2", "resumed after cancel"));
     let registry = prompt_registry(store.clone(), provider.clone());
 
+    let writes = write_counter::WriteCounter::default();
     let mut active = Session::open(&registry, "active-cancel").await;
     active
         .send(run_request(
@@ -872,6 +875,8 @@ async fn cancel_settles_pending_round_and_stale_resume_skips_replay() {
         if let Some(pb::agent_server_message::Message::ExecServerMessage(_)) =
             active.next_message().await.message
         {
+            // The client dispatched the shell once before the stop arrived.
+            writes.record("tool", "call-1");
             break;
         }
     }
@@ -949,6 +954,7 @@ async fn cancel_settles_pending_round_and_stale_resume_skips_replay() {
         0,
         "stale side-effecting pending tool call must not be replayed"
     );
+    writes.assert_once("tool", "call-1");
     let history = history_text(&provider, 1);
     assert!(
         history.contains("cancelled before it completed"),

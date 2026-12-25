@@ -489,6 +489,7 @@ impl ConversationOutput {
                             interrupted_tool_calls.extend(active_tool_calls.iter().cloned());
                             continue;
                         }
+                        let cancellation = self.run.cancellation_token();
                         for dispatched in self
                             .tools
                             .start_batch(
@@ -507,6 +508,7 @@ impl ConversationOutput {
                                     .await?,
                                 &self.context.dynamic_tools,
                                 &self.context.exec,
+                                &|| cancellation.is_cancelled(),
                             )
                             .await?
                         {

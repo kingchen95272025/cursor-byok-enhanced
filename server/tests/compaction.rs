@@ -678,6 +678,146 @@ async fn assistant_terminated_history_is_sent_with_a_user_tail() {
     );
 }
 
+async fn compaction_model_hash(store: &cursor_server::store::Store) -> String {
+    store
+        .create_model(&ModelConfigInput {
+            sort_order: 0,
+            display_name: "Auto Compact Model".into(),
+            group_name: None,
+            model_type: ModelType::OpenAi,
+            base_url: "https://example.com/v1/chat/completions".into(),
+            use_full_url: true,
+            api_key: "test-key".into(),
+            tooltip_data: "Auto Compact Model".into(),
+            model_id: "auto-compact-model".into(),
+            reasoning_effort: None,
+            openai_endpoint: OPENAI_CHAT_ENDPOINT.into(),
+            openai_extra_params_enabled: false,
+            openai_extra_params: serde_json::json!({}),
+            custom_headers_enabled: false,
+            custom_headers: serde_json::json!({}),
+            anthropic_extra_params_enabled: false,
+            anthropic_extra_params: serde_json::json!({}),
+            context_window_tokens: Some(100_000),
+            max_completion_tokens: None,
+            anthropic_max_tokens: None,
+            anthropic_thinking_effort: None,
+            thinking_budget_tokens: None,
+            preset_context: None,
+            preset_effort: None,
+            preset_fast: None,
+        })
+        .await
+        .unwrap()
+        .model_hash
+}
+
+#[tokio::test]
+async fn compacted_history_survives_follow_up_and_a_store_reopen() {
+    let (directory, store) = fixtures::temp_store().await;
+    let model_hash = compaction_model_hash(&store).await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(text_response(&"x".repeat(400_000), 150_000, 1_000));
+    provider.push(text_response("automatic durable summary", 120_000, 20));
+    provider.push(text_response("continued after compaction", 20_000, 20));
+    provider.push(text_response("after reopen", 20_000, 20));
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(
+            PromptAssets::load(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("prompt/cursor")
+                    .as_path(),
+            )
+            .unwrap(),
+        ),
+    );
+    let first = run(
+        &registry,
+        "reopen-first",
+        user_request(
+            "reopen-conversation",
+            "reopen-user-1",
+            "start",
+            &model_hash,
+            None,
+        ),
+    )
+    .await;
+    let first_state = first.checkpoints.last().unwrap().clone();
+    let second = run(
+        &registry,
+        "reopen-second",
+        user_request(
+            "reopen-conversation",
+            "reopen-user-2",
+            "continue",
+            &model_hash,
+            Some(first_state),
+        ),
+    )
+    .await;
+    assert_eq!(second.summary_started, 1);
+    assert_eq!(second.summary_completed, 1);
+    let second_state = second.checkpoints.last().unwrap().clone();
+    assert_eq!(provider.requests().len(), 3);
+
+    // Process restart: close the old pool and reopen the same database file.
+    store.pool().close().await;
+    let url = format!("sqlite://{}", directory.path().join("test.db").display());
+    let reopened = cursor_server::store::Store::connect(&url).await.unwrap();
+    let reopened_registry = TransportRegistry::new(
+        reopened.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(
+            PromptAssets::load(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("prompt/cursor")
+                    .as_path(),
+            )
+            .unwrap(),
+        ),
+    );
+    let third = run(
+        &reopened_registry,
+        "reopen-third",
+        user_request(
+            "reopen-conversation",
+            "reopen-user-3",
+            "after reopen",
+            &model_hash,
+            Some(second_state),
+        ),
+    )
+    .await;
+    assert_eq!(
+        third.turn_ended, 1,
+        "the reopened store serves the continuation"
+    );
+    assert_eq!(provider.requests().len(), 4);
+
+    let requests = provider.requests();
+    let history = serde_json::to_string(&requests[3].history).unwrap();
+    assert!(
+        history.contains("automatic durable summary"),
+        "the durable summary survives the store reopen"
+    );
+    assert!(history.contains("after reopen"));
+    assert!(
+        !history.contains(&"x".repeat(400_000)),
+        "the compacted-away answer must not come back after the reopen"
+    );
+    assert!(requests[3]
+        .history
+        .iter()
+        .all(|message| match &message.content {
+            ProjectedContent::Assistant { text, .. } => text.len() != 400_000,
+            _ => true,
+        }));
+    fixtures::assert_database_integrity(&reopened).await;
+}
+
 #[derive(Default)]
 struct Output {
     checkpoints: Vec<pb::ConversationStateStructure>,
