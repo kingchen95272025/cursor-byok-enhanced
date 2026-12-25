@@ -1,7 +1,7 @@
 //! Implements Cursor HTTP endpoints outside the Agent Run stream.
 use axum::{
     body::{to_bytes, Body, Bytes},
-    extract::{DefaultBodyLimit, Extension, State},
+    extract::{DefaultBodyLimit, Extension, Path, State},
     http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode},
     routing::{get, post},
     Json, Router,
@@ -101,6 +101,7 @@ fn router_with_proxy(
     Router::new()
         .route("/__byok-api__/healthz", get(health))
         .route("/__byok-api__/runs", get(active_runs))
+        .route("/__byok-api__/runs/{run_id}", get(run_report))
         .route("/__byok-api__/account", get(account_status))
         .route("/__byok-api__/account/switch", post(account_switch))
         .route("/agent.v1.AgentService/RunSSE", post(run_sse_handler))
@@ -253,6 +254,25 @@ async fn active_runs(State(registry): State<TransportRegistry>) -> Json<serde_js
     Json(serde_json::json!({
         "active": registry.conversations().active_run_count().await
     }))
+}
+
+/// Per-Run diagnostics for the bridge console: ownership, provider calls, tool
+/// rounds and the matching Cursor route trace. Request/response bodies and tool
+/// arguments stay out of the report; unknown Runs map to 404 not_found.
+async fn run_report(
+    State(registry): State<TransportRegistry>,
+    Path(run_id): Path<String>,
+) -> Result<Json<serde_json::Value>> {
+    let run_id = run_id.trim();
+    let report = registry
+        .store()
+        .run_report(run_id)
+        .await?
+        .ok_or_else(|| crate::Error::RunNotFound(run_id.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "report": report,
+    })))
 }
 
 /// Local account status for the bridge console: virtual account, real account

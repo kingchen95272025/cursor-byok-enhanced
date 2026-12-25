@@ -4,6 +4,7 @@
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use cursor_server::{
@@ -16,6 +17,14 @@ use tokio_util::sync::CancellationToken;
 
 enum FakeResponse {
     Events(Vec<Result<ModelEvent, Error>>),
+    Delayed {
+        delay: Duration,
+        events: Vec<Result<ModelEvent, Error>>,
+    },
+    Paced {
+        gap: Duration,
+        events: Vec<Result<ModelEvent, Error>>,
+    },
     Gated {
         ready: Arc<tokio::sync::Notify>,
         events: Vec<Result<ModelEvent, Error>>,
@@ -51,6 +60,27 @@ impl FakeProvider {
             .unwrap()
             .push_back(FakeResponse::Pending);
     }
+    /// Emits the whole stream after `delay`, simulating an upstream that is slow
+    /// to send its first byte (issue #62 P1 baselines and C4 fault injection).
+    pub fn push_delayed(&self, events: Vec<ModelEvent>, delay: Duration) {
+        self.responses
+            .lock()
+            .unwrap()
+            .push_back(FakeResponse::Delayed {
+                delay,
+                events: events.into_iter().map(Ok).collect(),
+            });
+    }
+    /// Emits one event every `gap`, simulating a slow or dripping upstream.
+    pub fn push_paced(&self, events: Vec<ModelEvent>, gap: Duration) {
+        self.responses
+            .lock()
+            .unwrap()
+            .push_back(FakeResponse::Paced {
+                gap,
+                events: events.into_iter().map(Ok).collect(),
+            });
+    }
     pub fn push_gated(&self, events: Vec<ModelEvent>) -> Arc<tokio::sync::Notify> {
         let ready = Arc::new(tokio::sync::Notify::new());
         self.responses
@@ -82,6 +112,19 @@ impl Provider for FakeProvider {
             .expect("fake response configured");
         match events {
             FakeResponse::Events(events) => Box::pin(stream::iter(events)),
+            FakeResponse::Delayed { delay, events } => Box::pin(
+                stream::once(async move {
+                    tokio::time::sleep(delay).await;
+                    events
+                })
+                .flat_map(stream::iter),
+            ),
+            FakeResponse::Paced { gap, events } => {
+                Box::pin(stream::iter(events).then(move |event| async move {
+                    tokio::time::sleep(gap).await;
+                    event
+                }))
+            }
             FakeResponse::Gated { ready, events } => Box::pin(
                 stream::once(async move {
                     ready.notified().await;

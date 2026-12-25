@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.64**，对应插件 `0.3.29`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.65**，对应插件 `0.3.30`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -201,7 +201,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.64
+  --version          → 输出 0.2.65
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -221,7 +221,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.64`。
+- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.65`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -684,3 +684,11 @@ is_background =
   - `SHELL_FOLLOW_UP` 改为条件式：“Only notify the user about the background shell task result if it changes your conclusions, unblocks further work, or requires user action. If the task ended as expected without affecting the conversation, do not reply to this notification and do not restate the result. Perform any follow-up actions the result requires.”；
   - 新增 `SHELL_FOLLOW_UP_FAILED`：任一完成的 Shell 任务 `status=error` 时仍明确要求告知失败并跟进（“The background shell task failed. Briefly inform the user about the failure and perform any follow-up actions (if needed).”）；`project()` 按状态选择文案，混合 Shell + Subagent 完成时组合「Shell 文案 + 原 `FOLLOW_UP`」；`<system_notification>` 文本与 `reason=TaskProgress/Reparented` 的去重路径不变。
 - **验证**：`insert_messages.rs` 新增 `shell_completion_only_notifies_when_the_result_matters`、`mixed_shell_and_subagent_completion_keeps_both_prompts`；`tests/conversation_delivery.rs` 更新 `SHELL_FOLLOW_UP` 常量与断言，新增 `failed_background_shell_completion_still_asks_to_inform_the_user` 与 `steer_followups_then_background_shell_completion_keeps_order`（A 两次 InjectContext 注入 + 完成 + B Shell aborted 完成：断言 queued/delivered/appended 顺序、A 第 3 次模型上下文末两项为 U1/U2、B 上下文 U1 < U2 < 结论 < `runtime:background-completed` 且 runtime 在末尾、B 文案为条件式不含 “Briefly inform”、checkpoint turns = `[A turn, B simulated turn]`）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿。
+
+### 4.27 按 Run 导出诊断接口与测试夹具（issue #62 批次 1，0.2.65）
+
+- **需求**：issue #62 希望支持「按 Run ID 一键导出的脱敏时间线」，用于定位会话中断、重复执行与工具结果未知等问题；桥接侧只负责聚合与脱敏，引擎提供只读的 Run 聚合数据。
+- **接口（`api/cursor/handlers.rs`）**：新增只读 `GET /__byok-api__/runs/{run_id}`，经 `TransportRegistry::store()` 调用 `Store::run_report`；未知 Run 复用 `Error::RunNotFound` 返回 404 `not_found`；响应 `{"ok":true,"report":{...}}`。
+- **存储（`store/runs.rs`）**：`Store::run_report(run_id)` 返回 `run`（`runs` 行：run_id、conversation_id、cursor_request_id、父 Run、run_kind/subagent_kind、status、provider_call_index、base/head checkpoint、失败分类/摘要与时间戳）、`invalidated`（`invalidated_generations`）、按 `provider_call_index` 排序的 `llm_calls`（复用 `llm_calls.rs::summary_from_row`；最多 500 条，超出标 `llm_calls_truncated`）、`tool_rounds` 与调用摘要（最多 200 条，只含 `call_index`/`call_id`/`name`/`status`/`has_result`/`result_is_error`/`has_argument_error`/`completed_at_ms`）、按 `cursor_request_id` 关联的 `cursor_trace`。**不返回**请求/响应正文、`arguments_json`、`result_content` 与 `assistant_json`，供桥接直接对外分享；默认库与轻量内存库（`Store::connect_lite`）共用同一查询。
+- **测试夹具**：`tests/support/fake_provider.rs` 新增 `push_delayed`（整段延迟）与 `push_paced`（逐事件间隔），供后续性能基线与故障注入使用；新增 `tests/support/write_counter.rs`（唯一编号模拟写入计数，`assert_once` / `assert_all_once`）；`tests/harness_support.rs` 冒烟验证夹具。
+- **验证**：新增 `tests/run_report.rs`（3 项：聚合字段与正文省略、HTTP 200/404、lite 内存库）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全绿（489 项）。

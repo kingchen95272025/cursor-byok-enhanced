@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.65 — 2026-12-25
+
+- **新增（issue #62 批次 1：按 Run ID 导出诊断数据）**：
+  - 只读接口 `GET /__byok-api__/runs/{run_id}`（`api/cursor/handlers.rs` → `Store::run_report`，`store/runs.rs`）：返回 run 元数据、失效记录（`invalidated_generations`）、按 `provider_call_index` 排序的 `llm_calls`（最多 500 条，超出标 `llm_calls_truncated`）、`tool_rounds` 与调用摘要（最多 200 条，只含名称/状态/是否有结果/是否有参数错误/完成时间，**不含** `arguments_json`、`result_content`、`assistant_json`）、按 `cursor_request_id` 关联的 `cursor_trace`；未知 Run 返回 404 `not_found`；默认文件库与轻量内存库（`Store::connect_lite`）共用同一查询。
+  - 测试夹具：`tests/support/fake_provider.rs` 新增 `push_delayed` / `push_paced`（延迟与事件间隔，用于性能基线与故障注入）；新增 `tests/support/write_counter.rs`（唯一编号模拟写入计数，`assert_once` / `assert_all_once`）；冒烟测试 `tests/harness_support.rs`。
+  - 验证：新增 `tests/run_report.rs`（聚合字段、正文省略、HTTP 200/404、lite 内存库）3 项；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全绿（489 项）。
+- 版本号升至 0.2.65。
+
 ## 0.2.64 — 2026-12-25
 
 - **修复（issue #64：BootstrapStatsig 偶发回退 local 缺少 Molten 门控，导致客户端反复切回旧 Agents Window 并“隐藏”新建会话）**：
