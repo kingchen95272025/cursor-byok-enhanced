@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.69 — 2026-12-26
+
+- **修复（issue #64 跟进：BootstrapStatsig Connect-JSON 响应解码失败与回退编码不对齐）**：
+  - **根因**：Molten Agents Window 以 Connect-JSON（`Content-Type: application/json`）请求 `BootstrapStatsig`，上游返回 `{"config":"<转义 Statsig config>","generatedAtMs":…}`；`cursor/services/analytics.rs::patch_upstream` 只按 protobuf 解码，合法 JSON 响应每次刷新都失败并重试一次后回退 local，`remember_molten_gates` 仅在 proto 成功路径调用导致 `statsig-gate-memory.json` 从未生成；`local_response` 固定返回 `application/proto`，与 JSON 请求不匹配。上游短暂不可达时也回退丢 molten gates。
+  - **修复**：新增 `uses_json_encoding` 按 `Content-Type` 媒体类型（`application/json` / `application/connect+json`，忽略参数与大小写）识别编码；`patch_upstream` 按响应编码分派 `patch_proto_upstream` 与 `patch_json_upstream`，JSON 分支解析 `config` 字符串、复用 `patch_statsig_config`（固定 gate 补丁 + `remember_molten_gates` + 日志）、保留外层字段并写回（支持 Connect envelope 重封）；`local_response(wants_json)` 按请求编码返回 JSON（`generatedAtMs` 为 proto3 JSON 字符串）或 proto，所有回退路径共用并保留记忆 molten gates。
+  - **测试**：`analytics.rs` 新增 `recognizes_connect_json_content_types`、`patches_connect_json_bootstrap_and_remembers_molten_gates`、`patches_framed_connect_json_bootstrap`、`rejects_invalid_connect_json_bootstrap`、`local_response_matches_request_encoding`；`tests/statsig_bootstrap.rs` 新增 3 项 JSON 集成用例（JSON 上游成功写记忆与 gzip/molten=false、JSON 坏响应回退、上游不可达时 JSON/proto 回退保留记忆）。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全绿（528 passed / 0 failed / 7 ignored）。
+- 版本号升至 0.2.69。
+
 ## 0.2.68 — 2026-12-26
 
 - **修复（issue #66：历史会话中官方 Claude assistant 消息含多个 reasoning signature 时恢复解码失败）**：

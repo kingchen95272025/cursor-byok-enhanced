@@ -21,7 +21,7 @@ use std::{
 };
 
 use axum::{
-    body::{to_bytes, Body},
+    body::{to_bytes, Body, Bytes},
     extract::State,
     http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     response::Response,
@@ -63,8 +63,37 @@ enum FakeReply {
         molten: Option<bool>,
         encoding: Option<&'static str>,
     },
+    /// Connect-JSON bootstrap as Molten's JSON request receives it.
+    JsonBootstrap {
+        molten: Option<bool>,
+        encoding: Option<&'static str>,
+    },
     /// HTTP 200 with a non-protobuf edge error page.
     Garbage,
+}
+
+/// Encoding of the client's `BootstrapStatsig` request: the built-in window
+/// speaks protobuf, the Molten Agents Window speaks Connect-JSON.
+#[derive(Clone, Copy)]
+enum ConnectFormat {
+    Proto,
+    Json,
+}
+
+impl ConnectFormat {
+    fn content_type(self) -> &'static str {
+        match self {
+            ConnectFormat::Proto => "application/proto",
+            ConnectFormat::Json => "application/json",
+        }
+    }
+
+    fn request_body(self) -> &'static str {
+        match self {
+            ConnectFormat::Proto => "",
+            ConnectFormat::Json => "{}",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -100,6 +129,24 @@ async fn handle(State(state): State<FakeUpstream>) -> Response<Body> {
             }
             response
         }
+        FakeReply::JsonBootstrap { molten, encoding } => {
+            let mut body = json_bootstrap_body(molten);
+            if let Some(encoding) = encoding {
+                body = compress(encoding, &body);
+            }
+            let mut response = Response::new(Body::from(body));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            if let Some(encoding) = encoding {
+                response.headers_mut().insert(
+                    header::CONTENT_ENCODING,
+                    HeaderValue::from_str(encoding).unwrap(),
+                );
+            }
+            response
+        }
         FakeReply::Garbage => {
             let mut response = Response::new(Body::from("<!DOCTYPE html><html>edge error</html>"));
             response
@@ -110,7 +157,7 @@ async fn handle(State(state): State<FakeUpstream>) -> Response<Body> {
     }
 }
 
-fn bootstrap_body(molten: Option<bool>) -> Vec<u8> {
+fn upstream_config(molten: Option<bool>) -> Value {
     let mut gates = Map::new();
     if let Some(enabled) = molten {
         gates.insert(
@@ -122,17 +169,30 @@ fn bootstrap_body(molten: Option<bool>) -> Vec<u8> {
             json!({"name": MOLTEN_OPEN_BETA_KEY, "value": enabled}),
         );
     }
-    let config = json!({
+    json!({
         "feature_gates": Value::Object(gates),
         "dynamic_configs": {},
         "hash_used": "djb2",
         "user": {"userID": "upstream-account"}
-    });
+    })
+}
+
+fn bootstrap_body(molten: Option<bool>) -> Vec<u8> {
     BootstrapStatsigResponse {
-        config: config.to_string(),
+        config: upstream_config(molten).to_string(),
         generated_at_ms: 1,
     }
     .encode_to_vec()
+}
+
+/// Connect-JSON unary reply: `{"config": "<escaped Statsig config>",
+/// "generatedAtMs": "<uint64 as proto3 JSON string>"}`.
+fn json_bootstrap_body(molten: Option<bool>) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "config": upstream_config(molten).to_string(),
+        "generatedAtMs": "1700000000000"
+    }))
+    .unwrap()
 }
 
 fn compress(encoding: &str, payload: &[u8]) -> Vec<u8> {
@@ -195,14 +255,17 @@ async fn test_router(upstream: &str) -> (tempfile::TempDir, Router) {
     (directory, app)
 }
 
-async fn exchange(replies: Vec<FakeReply>) -> (FakeUpstream, StatusCode, HeaderMap, Value) {
+async fn exchange_format(
+    format: ConnectFormat,
+    replies: Vec<FakeReply>,
+) -> (FakeUpstream, StatusCode, HeaderMap, Bytes) {
     let (upstream, base) = start_upstream(replies).await;
     let (_directory, app) = test_router(&base).await;
     let response = app
         .oneshot(
             Request::post(BOOTSTRAP_PATH)
-                .header(header::CONTENT_TYPE, "application/proto")
-                .body(Body::from(Vec::new()))
+                .header(header::CONTENT_TYPE, format.content_type())
+                .body(Body::from(format.request_body()))
                 .unwrap(),
         )
         .await
@@ -210,9 +273,23 @@ async fn exchange(replies: Vec<FakeReply>) -> (FakeUpstream, StatusCode, HeaderM
     let status = response.status();
     let headers = response.headers().clone();
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (upstream, status, headers, body)
+}
+
+async fn exchange(replies: Vec<FakeReply>) -> (FakeUpstream, StatusCode, HeaderMap, Value) {
+    let (upstream, status, headers, body) = exchange_format(ConnectFormat::Proto, replies).await;
     let message = BootstrapStatsigResponse::decode(body.as_ref()).expect("bootstrap protobuf");
     let config: Value = serde_json::from_str(&message.config).unwrap();
     (upstream, status, headers, config)
+}
+
+/// Parses a Connect-JSON bootstrap reply into `(outer JSON, Statsig config)`.
+fn parse_json_reply(body: &Bytes) -> (Value, Value) {
+    let outer: Value = serde_json::from_slice(body).expect("Connect-JSON bootstrap body");
+    let raw_config = outer["config"]
+        .as_str()
+        .expect("Connect-JSON config string");
+    (outer.clone(), serde_json::from_str(raw_config).unwrap())
 }
 
 fn gate_value(config: &Value, key: &str) -> Option<Value> {
@@ -265,12 +342,20 @@ fn memory_file() -> PathBuf {
     isolated_data_dir().join(GATE_MEMORY_FILE)
 }
 
+/// Every case shares one temporary data directory and gate-memory file, so
+/// they run one at a time.
+async fn test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    LOCK.lock().await
+}
+
 fn memory_value() -> Value {
     serde_json::from_str(&std::fs::read_to_string(memory_file()).unwrap()).unwrap()
 }
 
 #[tokio::test]
 async fn statsig_bootstrap_keeps_molten_gates_through_edge_failures() {
+    let _guard = test_lock().await;
     let _ = std::fs::remove_file(memory_file());
 
     // Healthy upstream: the response is patched as before and the Molten gate
@@ -371,4 +456,205 @@ async fn statsig_bootstrap_keeps_molten_gates_through_edge_failures() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(config["user"]["userID"], "local_ultra");
     assert_molten_local(&config, false);
+}
+
+#[tokio::test]
+async fn connect_json_bootstrap_is_patched_and_remembers_molten_gates() {
+    let _guard = test_lock().await;
+    let _ = std::fs::remove_file(memory_file());
+
+    // Molten's Connect-JSON request gets a Connect-JSON reply patched in place,
+    // and the reply seeds the gate memory (previously every JSON reply failed
+    // protobuf decoding, so the memory was never written).
+    let (upstream, status, headers, body) = exchange_format(
+        ConnectFormat::Json,
+        vec![FakeReply::JsonBootstrap {
+            molten: Some(true),
+            encoding: None,
+        }],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE),
+        Some(&HeaderValue::from_static("application/json"))
+    );
+    let (outer, config) = parse_json_reply(&body);
+    assert_eq!(outer["generatedAtMs"], "1700000000000");
+    assert_molten_upstream(&config, true);
+    assert_eq!(
+        gate_value(&config, "long_running_jobs"),
+        Some(Value::Bool(true))
+    );
+    assert_eq!(
+        gate_value(&config, "agent_host_local_loop"),
+        Some(Value::Bool(false))
+    );
+    assert_eq!(config["user"]["userID"], "upstream-account");
+    assert_eq!(
+        memory_value(),
+        json!({
+            "molten_agents_window": true,
+            "molten_agents_window_open_beta": true
+        })
+    );
+
+    // A gzip-compressed JSON reply is decoded, patched and returned without the
+    // stale encoding header.
+    let (upstream, status, headers, body) = exchange_format(
+        ConnectFormat::Json,
+        vec![FakeReply::JsonBootstrap {
+            molten: Some(true),
+            encoding: Some("gzip"),
+        }],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE),
+        Some(&HeaderValue::from_static("application/json"))
+    );
+    assert!(headers.get(header::CONTENT_ENCODING).is_none());
+    let (_outer, config) = parse_json_reply(&body);
+    assert_molten_upstream(&config, true);
+    assert_eq!(config["user"]["userID"], "upstream-account");
+
+    // An upstream JSON reply turning the gates off updates the memory, so the
+    // next JSON local fallback also keeps them off.
+    let (_upstream, status, _headers, body) = exchange_format(
+        ConnectFormat::Json,
+        vec![FakeReply::JsonBootstrap {
+            molten: Some(false),
+            encoding: None,
+        }],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_outer, config) = parse_json_reply(&body);
+    assert_molten_upstream(&config, false);
+    assert_eq!(
+        memory_value(),
+        json!({
+            "molten_agents_window": false,
+            "molten_agents_window_open_beta": false
+        })
+    );
+}
+
+#[tokio::test]
+async fn connect_json_local_fallback_keeps_encoding_and_molten_gates() {
+    let _guard = test_lock().await;
+    let _ = std::fs::remove_file(memory_file());
+
+    // Healthy JSON reply first: seeds the memory through the JSON path.
+    let (_upstream, status, _headers, _body) = exchange_format(
+        ConnectFormat::Json,
+        vec![FakeReply::JsonBootstrap {
+            molten: Some(true),
+            encoding: None,
+        }],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        memory_value(),
+        json!({
+            "molten_agents_window": true,
+            "molten_agents_window_open_beta": true
+        })
+    );
+
+    // Two undecodable replies exhaust the retry and fall back to the local
+    // bootstrap in Connect-JSON (matching the request encoding), keeping the
+    // remembered Molten gates.
+    let (upstream, status, headers, body) = exchange_format(
+        ConnectFormat::Json,
+        vec![FakeReply::Garbage, FakeReply::Garbage],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE),
+        Some(&HeaderValue::from_static("application/json"))
+    );
+    let (outer, config) = parse_json_reply(&body);
+    assert!(outer["generatedAtMs"].is_string(), "{outer}");
+    assert_eq!(config["user"]["userID"], "local_ultra");
+    assert_molten_local(&config, true);
+    assert_eq!(
+        gate_value(&config, "long_running_jobs"),
+        Some(Value::Bool(true))
+    );
+    assert_eq!(
+        gate_value(&config, "agent_host_local_loop"),
+        Some(Value::Bool(false))
+    );
+}
+
+#[tokio::test]
+async fn unreachable_upstream_falls_back_in_request_encoding() {
+    let _guard = test_lock().await;
+    let _ = std::fs::remove_file(memory_file());
+
+    // Seed the gate memory through a healthy JSON reply, then point the bridge
+    // at a closed loopback port: a temporary network failure (mileswild's
+    // report) must keep the remembered gates and reply in each request's own
+    // encoding.
+    let (_upstream, status, _headers, _body) = exchange_format(
+        ConnectFormat::Json,
+        vec![FakeReply::JsonBootstrap {
+            molten: Some(true),
+            encoding: None,
+        }],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let (_directory, app) = test_router(&format!("http://{address}")).await;
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(BOOTSTRAP_PATH)
+                .header(header::CONTENT_TYPE, ConnectFormat::Json.content_type())
+                .body(Body::from(ConnectFormat::Json.request_body()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE),
+        Some(&HeaderValue::from_static("application/json"))
+    );
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let (_outer, config) = parse_json_reply(&body);
+    assert_eq!(config["user"]["userID"], "local_ultra");
+    assert_molten_local(&config, true);
+
+    let response = app
+        .oneshot(
+            Request::post(BOOTSTRAP_PATH)
+                .header(header::CONTENT_TYPE, ConnectFormat::Proto.content_type())
+                .body(Body::from(ConnectFormat::Proto.request_body()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE),
+        Some(&HeaderValue::from_static("application/proto"))
+    );
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let message = BootstrapStatsigResponse::decode(body.as_ref()).expect("bootstrap protobuf");
+    let config: Value = serde_json::from_str(&message.config).unwrap();
+    assert_eq!(config["user"]["userID"], "local_ultra");
+    assert_molten_local(&config, true);
 }

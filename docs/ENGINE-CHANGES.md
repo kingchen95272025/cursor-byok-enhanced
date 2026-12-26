@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.68**，对应插件 `0.3.35`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.69**，对应插件 `0.3.36`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -202,7 +202,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.68
+  --version          → 输出 0.2.69
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -223,7 +223,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.68`。
+- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.69`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -724,3 +724,13 @@ is_background =
 - **根因（issue #65）**：Cursor CLI 会把同一批 MCP 工具同时发送在 `AgentRunRequest.mcp_tools` 与 `RequestContext.tools` 中；`compile/context.rs::dynamic_mcp` 对 `direct.chain(contextual)` 逐项插入并在归一化名称重复时返回协议错误；不同原始名归一化碰撞（`.`/`/` 等转为 `_`）也会触发同一失败。
 - **修复（issue #65，`compile/context.rs`）**：按归一化名称先去重，保留先出现的定义（`request.mcp_tools` 优先，重复项在解析 schema 前跳过）；原始名称不同但归一化碰撞时 `warn`（`normalized` / `selected` / `skipped`）并保留第一个；空名称与缺失 `input_schema` 校验保持不变。
 - **验证**：`checkpoint/messages/tests.rs` 新增 4 项（issue #66 双签名 + tool-call 解码、双签名拼接 thinking 并往返编码、多个 BYOK envelope 仍拒绝、BYOK envelope 优先于 opaque）；`compile/context.rs` 新增 4 项（request/context 重复工具去重、归一化碰撞保留首个、重复项缺 schema 不报错、唯一工具缺 schema 仍拒绝）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全绿。
+
+### 4.31 BootstrapStatsig Connect-JSON 兼容与回退编码对齐（issue #64 跟进，0.2.69）
+
+- **现象**：升级到 0.3.29+ 后 Molten 窗口仍偶发被踢回内置 Agents Window。`engine.log` 反复出现 `Cursor Statsig bootstrap was invalid`（重试一次后 `using local bootstrap`）：`status=200 OK content_type=application/json content_encoding=- body_len≈1192534 body_prefix_hex=7b22636f6e666967223a227b5c22666561747572655f6761`（`{"config":"{\"feature_ga`）。`statsig-gate-memory.json` 在纯 Molten 运行期间从未生成；上游短暂不可达（`error sending request`）同样回退 local 丢 molten gates。
+- **根因**：Molten Agents Window 以 Connect-JSON（`Content-Type: application/json`）请求 `BootstrapStatsig`，上游按同编码返回 `{"config":"<转义 Statsig config>","generatedAtMs":…}`；`analytics.rs::patch_upstream` 只按 protobuf 解码（`unary_payload` + `BootstrapStatsigResponse::decode`），对合法 JSON 响应必然失败 → 重试后回退 `local_response()`；`remember_molten_gates` 只在 proto 成功路径调用，JSON 响应永远写不进 gate memory；`local_response` 又固定返回 `application/proto`，与 JSON 请求编码不匹配。
+- **修复（`cursor/services/analytics.rs`）**：
+  - `uses_json_encoding`：按 `Content-Type` 媒体类型（忽略参数，大小写不敏感）识别 `application/json` 与 `application/connect+json`；请求侧决定回退响应编码，响应侧决定补丁路径。
+  - `patch_upstream` 按响应编码分派 `patch_proto_upstream`（原逻辑）与 `patch_json_upstream`：解析外层 JSON object 的 `config` 字符串 → `patch_statsig_config`（6 个固定 gate 补丁 + `remember_molten_gates` + `log_gates("upstream")`）→ 写回 `config` 并保留外层其它字段（如 `generatedAtMs`）→ 序列化（Connect envelope 已解帧则重新封装）；解压过的响应移除 `content-encoding` / `connect-content-encoding`；失败信息带 `response_summary`，沿用重试一次 → 回退 local。JSON 上游响应同样写入 `statsig-gate-memory.json`。
+  - `local_response(wants_json)`：JSON 请求返回 `Content-Type: application/json` 与 `{"config":"…","generatedAtMs":"<ms>"}`（proto3 JSON 的 `uint64` 为字符串）；proto 请求保持 `application/proto`；所有回退路径（读取请求体失败、上游拒绝、上游不可达、解码失败）都传入请求编码并读取记忆的 molten gates。
+- **验证**：`analytics.rs` 新增 `recognizes_connect_json_content_types`、`patches_connect_json_bootstrap_and_remembers_molten_gates`、`patches_framed_connect_json_bootstrap`、`rejects_invalid_connect_json_bootstrap`、`local_response_matches_request_encoding`；`tests/statsig_bootstrap.rs` 新增 `connect_json_bootstrap_is_patched_and_remembers_molten_gates`（JSON 上游成功写记忆、gzip JSON、molten=false 覆盖）、`connect_json_local_fallback_keeps_encoding_and_molten_gates`（连续坏响应 JSON 回退保留记忆）、`unreachable_upstream_falls_back_in_request_encoding`（上游不可达时 JSON/proto 各自编码回退并保留记忆）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（528 passed / 0 failed / 7 ignored）。

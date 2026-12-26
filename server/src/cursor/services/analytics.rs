@@ -99,6 +99,10 @@ pub async fn bootstrap_statsig(
     // body (edge error page or compressed payload), which used to drop the
     // account's gates until the next bootstrap.
     let (parts, body) = request.into_parts();
+    // The Molten Agents Window calls BootstrapStatsig with Connect-JSON
+    // (`Content-Type: application/json`) while the built-in window uses
+    // protobuf; every response must use the same encoding as its request.
+    let wants_json = uses_json_encoding(&parts.headers);
     let body = match to_bytes(body, usize::MAX).await {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -106,7 +110,7 @@ pub async fn bootstrap_statsig(
                 %error,
                 "cannot read Cursor Statsig bootstrap request; using local bootstrap"
             );
-            return local_response();
+            return local_response(wants_json);
         }
     };
     let mut retried = false;
@@ -128,16 +132,16 @@ pub async fn bootstrap_statsig(
                         %error,
                         "Cursor Statsig bootstrap was invalid; using local bootstrap"
                     );
-                    return local_response();
+                    return local_response(wants_json);
                 }
             },
             Ok(response) => {
                 tracing::warn!(status = %response.status, "Cursor Statsig bootstrap was rejected; using local bootstrap");
-                return local_response();
+                return local_response(wants_json);
             }
             Err(error) => {
                 tracing::warn!(%error, "Cursor Statsig bootstrap was unavailable; using local bootstrap");
-                return local_response();
+                return local_response(wants_json);
             }
         }
     }
@@ -146,53 +150,155 @@ pub async fn bootstrap_statsig(
 fn patch_upstream(response: proxy::BufferedResponse) -> Result<Response<Body>> {
     let decoded = decode_upstream_body(&response.headers, response.body.clone())?;
     let (framed, payload) = unary_payload(&decoded.body)?;
-    let mut message = BootstrapStatsigResponse::decode(payload).map_err(|error| {
-        Error::Protocol(format!(
-            "protobuf decode error: {error}; {}",
-            response_summary(&response)
-        ))
-    })?;
-    let mut config = serde_json::from_str::<Value>(&message.config).map_err(|error| {
-        Error::Protocol(format!(
-            "invalid Statsig bootstrap JSON: {error}; {}",
-            response_summary(&response)
-        ))
-    })?;
-    enable_agent_retries(&mut config)?;
-    disable_local_loop(&mut config)?;
-    enable_long_running_jobs(&mut config)?;
-    enable_agent_store_sync(&mut config)?;
-    enable_agent_host(&mut config)?;
-    disable_agent_websocket(&mut config)?;
-    remember_molten_gates(&config);
-    log_gates("upstream", &config);
-    message.config = serde_json::to_string(&config)?;
+    let body = if uses_json_encoding(&response.headers) {
+        patch_json_upstream(&response, payload, framed)?
+    } else {
+        patch_proto_upstream(&response, payload, framed)?
+    };
     let mut response = response;
     if decoded.decompressed {
         response.headers.remove(header::CONTENT_ENCODING);
         response.headers.remove("connect-content-encoding");
     }
-    Ok(response.with_body(encode_unary(&message, framed)))
+    Ok(response.with_body(body))
 }
 
-fn local_response() -> Result<Response<Body>> {
+/// Whether a Connect request or response uses the JSON encoding, judged by its
+/// `Content-Type` media type (`application/json` or `application/connect+json`,
+/// ignoring parameters such as `; charset=utf-8`).
+fn uses_json_encoding(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .is_some_and(|media_type| {
+            matches!(
+                media_type.as_str(),
+                "application/json" | "application/connect+json"
+            )
+        })
+}
+
+fn patch_proto_upstream(
+    response: &proxy::BufferedResponse,
+    payload: &[u8],
+    framed: bool,
+) -> Result<Bytes> {
+    let mut message = BootstrapStatsigResponse::decode(payload).map_err(|error| {
+        Error::Protocol(format!(
+            "protobuf decode error: {error}; {}",
+            response_summary(response)
+        ))
+    })?;
+    let mut config = parse_statsig_config(&message.config, response)?;
+    patch_statsig_config(&mut config)?;
+    message.config = serde_json::to_string(&config)?;
+    Ok(encode_unary(&message, framed))
+}
+
+/// Patches a Connect-JSON bootstrap reply (`{"config": "<escaped Statsig
+/// config>", "generatedAtMs": ...}`). Molten's JSON requests used to be decoded
+/// as protobuf, so every refresh failed and the gate memory was never written;
+/// parsing and re-encoding the envelope keeps JSON requests patchable and lets
+/// them feed the remembered Molten gates.
+fn patch_json_upstream(
+    response: &proxy::BufferedResponse,
+    payload: &[u8],
+    framed: bool,
+) -> Result<Bytes> {
+    let mut envelope: Value = serde_json::from_slice(payload).map_err(|error| {
+        Error::Protocol(format!(
+            "invalid Connect-JSON Statsig bootstrap: {error}; {}",
+            response_summary(response)
+        ))
+    })?;
+    let object = envelope.as_object_mut().ok_or_else(|| {
+        Error::Protocol(format!(
+            "Connect-JSON Statsig bootstrap must be an object; {}",
+            response_summary(response)
+        ))
+    })?;
+    let raw_config = object
+        .get("config")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            Error::Protocol(format!(
+                "Connect-JSON Statsig bootstrap has no config string; {}",
+                response_summary(response)
+            ))
+        })?
+        .to_owned();
+    let mut config = parse_statsig_config(&raw_config, response)?;
+    patch_statsig_config(&mut config)?;
+    object.insert(
+        "config".to_owned(),
+        Value::String(serde_json::to_string(&config)?),
+    );
+    let encoded = serde_json::to_vec(&envelope)?;
+    Ok(if framed {
+        frame_payload(&encoded)
+    } else {
+        Bytes::from(encoded)
+    })
+}
+
+fn parse_statsig_config(raw: &str, response: &proxy::BufferedResponse) -> Result<Value> {
+    serde_json::from_str::<Value>(raw).map_err(|error| {
+        Error::Protocol(format!(
+            "invalid Statsig bootstrap JSON: {error}; {}",
+            response_summary(response)
+        ))
+    })
+}
+
+/// Applies the bridge's gate overrides to an upstream Statsig config and
+/// remembers the account's Molten gates for later local fallbacks.
+fn patch_statsig_config(config: &mut Value) -> Result<()> {
+    enable_agent_retries(config)?;
+    disable_local_loop(config)?;
+    enable_long_running_jobs(config)?;
+    enable_agent_store_sync(config)?;
+    enable_agent_host(config)?;
+    disable_agent_websocket(config)?;
+    remember_molten_gates(config);
+    log_gates("upstream", config);
+    Ok(())
+}
+
+fn local_response(wants_json: bool) -> Result<Response<Body>> {
     let generated_at_ms = chrono::Utc::now().timestamp_millis() as u64;
     let config = local_config_at(generated_at_ms)?;
     log_gates("local", &config);
-    let message = BootstrapStatsigResponse {
-        config: serde_json::to_string(&config)?,
-        generated_at_ms,
+    let (content_type, body) = if wants_json {
+        // Connect-JSON (proto3 JSON) encodes the `uint64` field as a string.
+        let body = serde_json::to_vec(&json!({
+            "config": serde_json::to_string(&config)?,
+            "generatedAtMs": generated_at_ms.to_string(),
+        }))?;
+        ("application/json", body)
+    } else {
+        let message = BootstrapStatsigResponse {
+            config: serde_json::to_string(&config)?,
+            generated_at_ms,
+        };
+        ("application/proto", message.encode_to_vec())
     };
-    let body = message.encode_to_vec();
-    let mut response = Response::new(Body::from(body.clone()));
+    let length = body.len();
+    let mut response = Response::new(Body::from(body));
     *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/proto"),
-    );
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     response.headers_mut().insert(
         header::CONTENT_LENGTH,
-        body.len()
+        length
             .to_string()
             .parse()
             .expect("body length is a valid header value"),
@@ -691,10 +797,15 @@ fn encode_unary(message: &impl Message, framed: bool) -> Bytes {
     if !framed {
         return Bytes::from(payload);
     }
+    frame_payload(&payload)
+}
+
+/// Wraps a payload in a Connect unary envelope (`flags=0` + big-endian length).
+fn frame_payload(payload: &[u8]) -> Bytes {
     let mut output = BytesMut::with_capacity(5 + payload.len());
     output.put_u8(0);
     output.put_u32(payload.len() as u32);
-    output.extend_from_slice(&payload);
+    output.extend_from_slice(payload);
     output.freeze()
 }
 
@@ -960,5 +1071,189 @@ mod tests {
             summary.contains("body_prefix_hex=3c21444f43545950452068746d6c3e"),
             "{summary}"
         );
+    }
+
+    /// Serializes tests that point `CURSOR_BYOK_DATA_DIR` at a temporary
+    /// directory, since the variable is process-wide while tests run in
+    /// parallel.
+    static DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn isolated_data_dir() -> (std::sync::MutexGuard<'static, ()>, tempfile::TempDir) {
+        let guard = DATA_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let directory = tempfile::tempdir().unwrap();
+        std::env::set_var("CURSOR_BYOK_DATA_DIR", directory.path());
+        (guard, directory)
+    }
+
+    fn upstream_config(molten: Option<bool>) -> Value {
+        let mut gates = Map::new();
+        if let Some(enabled) = molten {
+            for name in [
+                MOLTEN_AGENTS_WINDOW_GATE,
+                MOLTEN_AGENTS_WINDOW_OPEN_BETA_GATE,
+            ] {
+                gates.insert(djb2(name), json!({"name": djb2(name), "value": enabled}));
+            }
+        }
+        json!({
+            "feature_gates": Value::Object(gates),
+            "dynamic_configs": {},
+            "hash_used": "djb2",
+            "user": {"userID": "upstream-account"}
+        })
+    }
+
+    fn json_response_placeholder() -> proxy::BufferedResponse {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        proxy::BufferedResponse {
+            status: StatusCode::OK,
+            headers,
+            body: Bytes::new(),
+        }
+    }
+
+    #[test]
+    fn recognizes_connect_json_content_types() {
+        let mut headers = HeaderMap::new();
+        assert!(!uses_json_encoding(&headers));
+
+        for (value, expected) in [
+            ("application/json", true),
+            ("application/json; charset=utf-8", true),
+            ("Application/JSON", true),
+            ("application/connect+json", true),
+            ("application/proto", false),
+            ("application/connect+proto", false),
+            ("text/html", false),
+        ] {
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_str(value).unwrap());
+            assert_eq!(
+                uses_json_encoding(&headers),
+                expected,
+                "content type {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn patches_connect_json_bootstrap_and_remembers_molten_gates() {
+        let (_guard, directory) = isolated_data_dir();
+        let config = upstream_config(Some(true));
+        let envelope = json!({
+            "config": config.to_string(),
+            "generatedAtMs": "1700000000000",
+            "unknownField": 7
+        });
+        let payload = serde_json::to_vec(&envelope).unwrap();
+
+        let patched = patch_json_upstream(&json_response_placeholder(), &payload, false).unwrap();
+
+        let patched: Value = serde_json::from_slice(&patched).unwrap();
+        assert_eq!(patched["generatedAtMs"], "1700000000000");
+        assert_eq!(patched["unknownField"], 7);
+        let config: Value = serde_json::from_str(patched["config"].as_str().unwrap()).unwrap();
+        assert_eq!(config["user"]["userID"], "upstream-account");
+        assert_eq!(gate_value(&config, "long_running_jobs"), Some(true));
+        assert_eq!(gate_value(&config, "agent_host_local_loop"), Some(false));
+        assert_eq!(gate_value(&config, MOLTEN_AGENTS_WINDOW_GATE), Some(true));
+        assert_eq!(
+            load_gate_memory(&directory.path().join(GATE_MEMORY_FILE)),
+            Some(GateMemory {
+                molten_agents_window: Some(true),
+                molten_agents_window_open_beta: Some(true),
+            })
+        );
+    }
+
+    #[test]
+    fn patches_framed_connect_json_bootstrap() {
+        let (_guard, _directory) = isolated_data_dir();
+        let config = upstream_config(Some(true));
+        let payload = serde_json::to_vec(&json!({
+            "config": config.to_string(),
+            "generatedAtMs": "1"
+        }))
+        .unwrap();
+        let framed = frame_payload(&payload);
+        let (is_framed, payload) = unary_payload(&framed).unwrap();
+        assert!(is_framed);
+
+        let patched = patch_json_upstream(&json_response_placeholder(), payload, true).unwrap();
+
+        let (framed_again, payload) = unary_payload(&patched).unwrap();
+        assert!(framed_again);
+        let outer: Value = serde_json::from_slice(payload).unwrap();
+        let config: Value = serde_json::from_str(outer["config"].as_str().unwrap()).unwrap();
+        assert_eq!(gate_value(&config, "long_running_jobs"), Some(true));
+        assert_eq!(gate_value(&config, "agent_host_local_loop"), Some(false));
+    }
+
+    #[test]
+    fn rejects_invalid_connect_json_bootstrap() {
+        let response = json_response_placeholder();
+
+        let error = patch_json_upstream(&response, br#"{"generatedAtMs":"1"}"#, false).unwrap_err();
+        assert!(
+            error.to_string().contains("has no config string"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("content_type=application/json"),
+            "{error}"
+        );
+
+        let error = patch_json_upstream(&response, b"<html>edge error</html>", false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid Connect-JSON Statsig bootstrap"),
+            "{error}"
+        );
+
+        let error = patch_json_upstream(&response, br#"{"config":"not json"}"#, false).unwrap_err();
+        assert!(
+            error.to_string().contains("invalid Statsig bootstrap JSON"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_response_matches_request_encoding() {
+        let (json, proto) = {
+            let (_guard, _directory) = isolated_data_dir();
+            (
+                local_response(true).unwrap(),
+                local_response(false).unwrap(),
+            )
+        };
+
+        assert_eq!(json.status(), StatusCode::OK);
+        assert_eq!(
+            json.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/json"))
+        );
+        let body = to_bytes(json.into_body(), usize::MAX).await.unwrap();
+        let outer: Value = serde_json::from_slice(&body).unwrap();
+        assert!(outer["generatedAtMs"].is_string(), "{outer}");
+        let config: Value = serde_json::from_str(outer["config"].as_str().unwrap()).unwrap();
+        assert_eq!(gate_value(&config, "long_running_jobs"), Some(true));
+        assert_eq!(gate_value(&config, "agent_host_local_loop"), Some(false));
+        assert_eq!(config["hash_used"], "djb2");
+
+        assert_eq!(
+            proto.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/proto"))
+        );
+        let body = to_bytes(proto.into_body(), usize::MAX).await.unwrap();
+        let message = BootstrapStatsigResponse::decode(body.as_ref()).unwrap();
+        let config: Value = serde_json::from_str(&message.config).unwrap();
+        assert_eq!(gate_value(&config, "long_running_jobs"), Some(true));
+        assert_eq!(gate_value(&config, "agent_host_local_loop"), Some(false));
     }
 }
